@@ -1,0 +1,83 @@
+{
+  "suite": "phase12_existing_ui_readonly_contract",
+  "generated_at": "2026-11-13T12:36:11.868828+00:00",
+  "ui_url": "http://127.0.0.1:8090",
+  "backend_url": "http://127.0.0.1:8081",
+  "project_path": "D:\\AIlearning\\customer-account-service",
+  "passed": 10,
+  "total": 10,
+  "results": [
+    {
+      "name": "UI HTML Knowledge Hub navigation",
+      "passed": true,
+      "status": 200,
+      "elapsed_ms": 351,
+      "error": null
+    },
+    {
+      "name": "UI JS Knowledge Hub actions",
+      "passed": true,
+      "status": 200,
+      "elapsed_ms": 31,
+      "error": null
+    },
+    {
+      "name": "UI gateway config",
+      "passed": true,
+      "status": 200,
+      "elapsed_ms": 29,
+      "error": null
+    },
+    {
+      "name": "Backend knowledge sync status",
+      "passed": true,
+      "status": 200,
+      "elapsed_ms": 43,
+      "error": null
+    },
+    {
+      "name": "UI gateway knowledge sync status",
+      "passed": true,
+      "status": 200,
+      "elapsed_ms": 139,
+      "error": null
+    },
+    {
+      "name": "UI/backend source ID parity",
+      "passed": true,
+      "backend_count": 6,
+      "ui_count": 6
+    },
+    {
+      "name": "Project source visibility",
+      "passed": true,
+      "source_count": 3,
+      "note": "Informational: zero sources is valid until connected"
+    },
+    {
+      "name": "UI gateway mapping documents",
+      "passed": true,
+      "status": 200,
+      "elapsed_ms": 12517,
+      "error": null
+    },
+    {
+      "name": "UI gateway knowledge documents",
+      "passed": true,
+      "status": 200,
+      "elapsed_ms": 133,
+      "error": null
+    },
+    {
+      "name": "UI gateway JIRA knowledge",
+      "passed": true,
+      "status": 200,
+      "elapsed_ms": 118,
+      "error": null
+    }
+  ],
+  "limitations": [
+    "Read-only checks only; no sync or source mutations performed",
+    "Incremental updates, deletions, scheduler, and cross-project isolation require controlled integration tests"
+  ]
+}
