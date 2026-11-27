@@ -725,10 +725,10 @@ function ciLiveStep(label,kind='running'){
 }
 function ciLiveStatus(value){const el=$('ciLiveStatus');if(el)el.textContent=value;}
 function ciLiveEvidence(payload){
+ const container=$('ciLiveEvidence');if(!container)return;
  const panel=payload?.panel;if(!panel||typeof panel!=='object')return;
  const key=String(panel.id||panel.key||panel.title||'Evidence');
  ciLivePanels.set(key,panel);
- const container=$('ciLiveEvidence');if(!container)return;
  container.replaceChildren();
  for(const p of [...ciLivePanels.values()].slice(-8)){
   const card=document.createElement('details');card.className='ci-live-card';
@@ -762,7 +762,7 @@ async function runStructuredImpact(target,query){
   setSteps([['error','Structured impact request failed']]);
  }finally{$('run').disabled=false;}
 }
-function run(){if(!requireProject())return;state.impactFocusOverride=null;const query=$('question').value.trim();if(!query)return toast('Enter a question');state.question=query;state.view='ask';setView('ask');const impactTarget=askImpactTarget(query);// JIRA ASK must use the comprehensive knowledge-agent endpoint; do not bypass it.
+function run(){if(!requireProject())return;state.impactFocusOverride=null;const query=$('question').value.trim();if(!query)return toast('Enter a question');ciLiveReset(state.project);state.investigation=null;state.result=null;state.question=query;state.view='ask';setView('ask');const impactTarget=askImpactTarget(query);// JIRA ASK must use the comprehensive knowledge-agent endpoint; do not bypass it.
  // Project path is passed to the event gateway below.
  if(impactTarget){runStructuredImpact(impactTarget,query);return;}$('run').disabled=true;$('runState').textContent='Running';setSteps([['running','Retrieving verified engineering evidence…']]);$('mainBody').innerHTML='<div class="empty">Waiting for backend response…</div>';const source=new EventSource('/ui/agent/events?'+new URLSearchParams({query,project_path:state.project,project:state.project}).toString());let finished=false;ciLiveStream=source;
 source.addEventListener('RUN_STARTED',()=>setSteps([['running','Starting agent run…']]));source.addEventListener('STEP_STARTED',e=>setSteps([['done','Query accepted'],['running',JSON.parse(e.data).step]]));source.addEventListener('STEP_STARTED',e=>ciLiveEvent(e,d=>ciLiveStep(d.step||'Agent step')));source.addEventListener('STEP_FINISHED',e=>setSteps([['done','Query accepted'],['done',JSON.parse(e.data).step]]));source.addEventListener('STEP_FINISHED',e=>ciLiveEvent(e,d=>ciLiveStep(d.step||'Step completed','done')));source.addEventListener('STATE_SNAPSHOT',e=>{const snapshot=JSON.parse(e.data);state.investigation=snapshot.investigation||null;renderAnswer(snapshot.result);saveRecent(query)});source.addEventListener('TOOL_EVIDENCE',e=>{const panel=JSON.parse(e.data).panel;setSteps([['done','Query accepted'],['running','Received '+(panel?.title||'tool evidence')]])});source.addEventListener('TOOL_EVIDENCE',e=>ciLiveEvent(e,d=>{ciLiveEvidence(d);ciLiveStatus('Evidence arriving')}));source.addEventListener('RUN_FINISHED',()=>{ciLiveStatus('Completed');ciLiveStep('Investigation completed','done');finished=true;source.close();if(ciLiveStream===source)ciLiveStream=null;$('run').disabled=false;$('runState').textContent='Completed';setSteps(state.result?executionSummary(state.result):[['done','Backend completed']])});source.addEventListener('RUN_ERROR',e=>{ciLiveStatus('Failed');ciLiveStep('Investigation failed','error');finished=true;source.close();if(ciLiveStream===source)ciLiveStream=null;$('run').disabled=false;$('runState').textContent='Failed';const m=JSON.parse(e.data).message;$('mainBody').innerHTML=notice(m);setSteps([['done','Query accepted'],['error','Backend request failed']])});source.onerror=()=>{if(!finished){ciLiveStatus('Disconnected');ciLiveStep('Stream disconnected','error');source.close();if(ciLiveStream===source)ciLiveStream=null;$('run').disabled=false;$('runState').textContent='Disconnected';$('mainBody').innerHTML=notice('Could not reach the ASK stream. Check backend and UI server.')}}}
