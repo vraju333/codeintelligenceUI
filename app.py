@@ -45,6 +45,8 @@ async def gateway(path: str, request: Request):
         if resp.status_code >= 400:
             raise HTTPException(resp.status_code, detail=resp.text[:700])
         return resp.json()
+    except httpx.ReadTimeout as exc:
+        raise HTTPException(504, "Backend response exceeded the 90-second read timeout; analysis may still be running. Check backend logs before retrying.") from exc
     except httpx.RequestError as exc:
         raise HTTPException(502, f'Backend unavailable at configured CI_BACKEND_URL: {type(exc).__name__}') from exc
     except ValueError as exc:

@@ -1,8 +1,49 @@
 'use strict';
 const $=id=>document.getElementById(id);let ciViewEpoch=0;const state={result:null,investigation:null,question:'',tab:'overview',view:'ask',project:'',recent:[]};
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+// Resolve issue links only from registered Jira sources in the selected workspace.
+const jiraKeyPattern=/^[A-Z][A-Z0-9_]*-\d+$/;
+function jiraTitle(value){
+ const key=String(value??'');
+ return jiraKeyPattern.test(key)?`<span data-ci-jira-key="${esc(key)}">${esc(key)}</span>`:esc(value);
+}
+function jiraBrowseUrl(key,sources,project){
+ if(!jiraKeyPattern.test(key)||!project)return null;
+ const prefix=key.slice(0,key.lastIndexOf('-'));
+ const urls=new Set();let unresolved=false;
+ for(const source of sources){
+  if(source.source_type!=='JIRA'||normalizeProjectPath(source.project_path)!==normalizeProjectPath(project))continue;
+  if(String(source.config?.project_key||'').toUpperCase()!==prefix)continue;
+  try{
+   const url=new URL(String(source.location||''));
+   if(!['http:','https:'].includes(url.protocol)||url.username||url.password||url.search||url.hash){unresolved=true;continue;}
+   url.pathname=url.pathname.replace(/\/+$/,'')+'/browse/'+encodeURIComponent(key);
+   urls.add(url.href);
+  }catch(_e){unresolved=true;}
+ }
+ return !unresolved&&urls.size===1?[...urls][0]:null;
+}
+let jiraSourceCache=null;
+async function hydrateJiraLinks(){
+ const project=state.project;
+ const nodes=[...document.querySelectorAll('[data-ci-jira-key]:not([data-ci-jira-resolved])')];
+ if(!project||!nodes.length)return;
+ nodes.forEach(n=>n.dataset.ciJiraResolved='pending');
+ if(!jiraSourceCache||jiraSourceCache.project!==project||Date.now()-jiraSourceCache.time>30000){
+  jiraSourceCache={project,time:Date.now(),promise:api('/api/knowledge-sync/status').then(r=>Array.isArray(r.sources)?r.sources:[]).catch(()=>[])};
+ }
+ const sources=await jiraSourceCache.promise;
+ if(state.project!==project)return;
+ for(const node of nodes){
+  if(!node.isConnected)continue;
+  const key=node.dataset.ciJiraKey,url=jiraBrowseUrl(key,sources,project);
+  node.dataset.ciJiraResolved='true';
+  if(!url)continue;
+  const a=document.createElement('a');a.href=url;a.target='_blank';a.rel='noopener noreferrer';a.textContent=key+' ↗';a.title='Open JIRA issue';node.replaceChildren(a);
+ }
+}
 const fmt=x=>typeof x==='string'?x:JSON.stringify(x,null,2);
-const item=(title,body)=>`<div class="item"><strong>${esc(title)}</strong><small>${esc(body)}</small></div>`;
+const item=(title,body)=>`<div class="item"><strong>${jiraTitle(title)}</strong><small>${esc(body)}</small></div>`;
 const notice=s=>`<div class="notice">${esc(s)}</div>`;
 function toast(msg){$('toast').textContent=msg;$('toast').style.display='block';setTimeout(()=>$('toast').style.display='none',3500)}
 async function api(path,opts={}){if(!PROJECT_FREE_PATHS.has(path.split('?')[0])){if(!state.project)throw Error('Select an indexed project first.');path=projectApiPath(path);opts=projectBody(opts)}const requestOptions={...opts};if(!requestOptions.method||String(requestOptions.method).toUpperCase()==='GET')requestOptions.cache='no-store';const res=await fetch('/ui/api'+path,requestOptions);const data=await res.json().catch(()=>({}));if(!res.ok)throw Error(data.detail||`HTTP ${res.status}`);return data}
@@ -35,7 +76,7 @@ function updateProjectGate(){
  ['run','question','followup'].forEach(id=>{const el=$(id);if(el)el.disabled=!ready});
  const syncBtn=$('syncProjectBtn');if(syncBtn)syncBtn.disabled=!ready||syncBtn.dataset.busy==='true';
 }
-function changeProject(path){ciViewEpoch++;if(ciLiveStream){ciLiveStream.close();ciLiveStream=null;}if(impactGitStream){impactGitStream.close();impactGitStream=null;}
+function changeProject(path){jiraSourceCache=null;ciViewEpoch++;if(ciLiveStream){ciLiveStream.close();ciLiveStream=null;}if(impactGitStream){impactGitStream.close();impactGitStream=null;}
  ciLiveReset(path);state.project=path;state.result=null;state.investigation=null;state.question='';state.impactFocusOverride=null;state.tab='overview';
  $('question').value='';$('mainBody').innerHTML=notice(path?'Project changed. Run a new analysis for the selected project.':'Select a project to begin.');
  $('runState').textContent=path?'Ready':'Project required';
@@ -162,7 +203,7 @@ function renderImpactLineage(r){
 const array=x=>Array.isArray(x)?x:[];
 const compact=(s,n=170)=>String(s??'').replace(/\s+/g,' ').slice(0,n);
 const evidenceCard=(icon,title,body,tag='')=>`<section class="ev-card"><div class="ev-card-head"><h3><span aria-hidden="true">${icon}</span> ${esc(title)}</h3>${tag?`<span class="ev-tag">${esc(tag)}</span>`:''}</div><div class="ev-card-body">${body}</div></section>`;
-const evidenceLine=(title,detail='',sub='')=>`<div class="ev-line"><strong>${esc(title)}</strong>${detail?`<div>${esc(detail)}</div>`:''}${sub?`<small>${esc(sub)}</small>`:''}</div>`;
+const evidenceLine=(title,detail='',sub='')=>`<div class="ev-line"><strong>${jiraTitle(title)}</strong>${detail?`<div>${esc(detail)}</div>`:''}${sub?`<small>${esc(sub)}</small>`:''}</div>`;
 const evidenceGrid=cards=>`<div class="ev-grid">${cards.join('')}</div>`;
 const technicalDetails=r=>`<details class="ev-technical"><summary>Technical details and source data</summary><p>Evidence and suggestions are kept separate. A requirement mention does not prove a code dependency or test execution.</p><pre class="impact-json">${esc(fmt(r))}</pre></details>`;
 function jiraCardsFromAnswer(answer){
@@ -336,8 +377,15 @@ function retrieveImpactGit(r,mode,value,project,container){
  stream.addEventListener('RUN_FINISHED',()=>finish('No verified Git commits were returned by ASK for this project and query.'));
  stream.onerror=()=>finish('Git lookup unavailable. Other impact evidence is still shown.');
 }
+function historicalFiles(r){return impactGitCommits(r).flatMap(c=>array(c.java_files).map(f=>({...f,commit:c})));}
+function historicalLink(url,label){return typeof url==='string'&&/^https?:\/\/[^\s]+$/i.test(url)?`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">${esc(label)} ↗</a>`:esc(label);}
+function historicalSource(f,m){const c=f.commit,removed=m?.change==='REMOVED',rev=removed?c.parent:c.sha,line=removed?m?.old_line:m?.line;const t=c.source_url_template;if(!t||!rev)return '';return t.replace('{revision}',encodeURIComponent(rev)).replace('{path}',String(f.file).split('/').map(encodeURIComponent).join('/'))+(line?'#L'+Number(line):'');}
+function historicalTests(r){const tests=historicalFiles(r).filter(f=>f.is_test).flatMap(f=>array(f.changed_methods).map(m=>({f,m})));return tests.length?`<div class="ci-impact-panel"><h4>Historical test method changes · ${tests.length}</h4><p class="ev-muted">Commit source evidence, not executed tests or imported QA records.</p>${tests.map(({f,m})=>`<div class="ev-line">${historicalLink(historicalSource(f,m),m.method)} · ${esc(m.change)}<small>${esc(f.file)}</small></div>`).join('')}</div>`:'';}
+function historicalOverview(r){const commits=impactGitCommits(r),files=historicalFiles(r);if(r.mode!=='jira'||!commits.some(c=>Array.isArray(c.java_files)))return '';const changes=files.flatMap(f=>array(f.changed_methods).map(m=>({f,m})));const metrics=[[commits.length,'Git commits'],[new Set(commits.flatMap(c=>array(c.changed_files))).size,'Changed files'],[changes.filter(x=>!x.f.is_test).length,'Production method changes'],[changes.filter(x=>x.f.is_test).length,'Test method changes']];return `<section class="ci-impact-highlights"><h3>Historical impact overview</h3><div class="ci-impact-metrics">${metrics.map(([n,l])=>`<div><b>${n}</b><span>${l}</span></div>`).join('')}</div>${files.map(f=>`<details class="ci-source-group"><summary>${historicalLink(historicalSource(f),f.file)} · ${array(f.changed_methods).length} changes</summary>${array(f.changed_methods).map(m=>`<div class="ev-line">${historicalLink(historicalSource(f,m),m.method)} · ${esc(m.change)}</div>`).join('')}<pre style="white-space:pre-wrap;overflow-wrap:anywhere">${array(f.diff_lines).map(esc).join('\n')}</pre><small>Available diff excerpt; not a complete method body.</small></details>`).join('')}${historicalTests(r)}<p class="ev-muted">Historical caller hierarchy and test execution are not established by these diffs.</p></section>`;}
 function requirementImpactHighlights(r){
  if(isUnmatchedAttribute(r))return '';
+ const historical=historicalOverview(r);
+ if(historical&&r.java_evidence?.status==='LIVE_SCOPE_LIMIT')return historical+`<p class="ev-muted">Live repository-wide analysis skipped due to repository size; current source coverage is not established.</p>`;
  const review=r.operation_evidence?.role_review||{};
  const primary=array(review.priority_operations),secondary=array(review.conditional_or_other_operations);
  const ops=[...primary,...secondary];
@@ -371,7 +419,7 @@ function requirementImpactHighlights(r){
   html+=`<details class="ci-impact-panel ci-methods"><summary>Java source evidence · ${methods.length} method mentions · ${groups.size} files · ${fields.length} fields</summary><p class="ev-muted">Grouped by Java source file. Method mentions are source evidence, not proof of JIRA implementation.</p>${groupHtml}${fields.length?`<details class="ci-source-group ci-fields-group"><summary>Field declarations <span class="ci-source-count">${fields.length} fields</span></summary><div class="ci-source-items">${fields.map(f=>evidenceLine(`${f.file||''}:${f.line||'—'}`,f.text||'')).join('')}</div></details>`:''}</details>`;
  }
  if(recommendations.length)html+=`<div class="ci-impact-panel"><h4>Recommended regression scenarios · not executed</h4>${recommendations.map(t=>evidenceLine(t.scenario||t.title||'Test scenario','','REQUIREMENT_DERIVED_NOT_EXECUTED')).join('')}</div>`;
- return html+'</section>';
+ return historical+html+'</section>';
 }
 // Deterministic question-specific presentation. Evidence stays sourced from the ASK response.
 // Never infer implementation status from the chosen view.
@@ -402,7 +450,7 @@ function renderFocusedImpact(r,focus){
  }else if(focus==='tests'){
   heading='Regression recommendations and coverage';
   const recs=array(r.regression_recommendations),existing=array(r.test_cases),scenarios=array(r.scenarios);
-  content=`<p class="ev-muted">Recommendations are not test executions. Existing scenarios and imported tests are shown separately.</p><h4>Recommended · ${recs.length}</h4>${recs.map(t=>evidenceLine(t.scenario||t.title||'Recommendation',t.classification||'NOT_EXECUTED')).join('')||notice('No recommendations returned.')}<h4>Existing scenarios · ${scenarios.length}</h4>${scenarios.map(x=>evidenceLine(x.name||x.scenario||x.scenario_id||'Scenario',x.description||'')).join('')||notice('No matching existing scenarios returned.')}<h4>Imported test cases · ${existing.length}</h4>${existing.map(x=>evidenceLine(x.title||x.name||x.test_case_id||'Test case',x.status||'Execution not verified')).join('')||notice('No imported test cases returned.')}`;
+  content=historicalTests(r)+`<p class="ev-muted">Recommendations are not test executions. Existing scenarios and imported tests are shown separately.</p><h4>Recommended · ${recs.length}</h4>${recs.map(t=>evidenceLine(t.scenario||t.title||'Recommendation',t.classification||'NOT_EXECUTED')).join('')||notice('No recommendations returned.')}<h4>Existing scenarios · ${scenarios.length}</h4>${scenarios.map(x=>evidenceLine(x.name||x.scenario||x.scenario_id||'Scenario',x.description||'')).join('')||notice('No matching existing scenarios returned.')}<h4>Imported test cases · ${existing.length}</h4>${existing.map(x=>evidenceLine(x.title||x.name||x.test_case_id||'Test case',x.status||'Execution not verified')).join('')||notice('No imported test cases returned.')}`;
  }else if(focus==='releases'){
   heading='Release history and baselines';
   const releases=array(r.releases),baselines=array(r.baselines||r.release_baselines);
@@ -433,7 +481,7 @@ function renderRequirementImpact(r){
  const current=r.jira?.jira_id? [{jira_id:r.jira.jira_id,summary:r.jira.summary,relationship:'CURRENT_REQUIREMENT'}]:[];
  const allJiras=[...current,...jiras.filter(j=>j.jira_id!==r.jira?.jira_id)];
  const cards=[];
- if(git.length)cards.push(evidenceCard('⑂',`Git changes · ${git.length}`,git.map(c=>{const sha=c.commit||c.sha||c.hash||c.commit_sha||'';const url=typeof c.url==='string'&&/^https:\/\/github\.com\//i.test(c.url)?c.url:'';return `<div class="ev-line"><strong>${esc(sha)}</strong><div>${esc(c.subject||c.message||'Commit')}</div><small>${esc(c.file||'')}</small>${url?`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">View commit ↗</a>`:''}</div>`}).join(''),'Git evidence'));
+ if(git.length)cards.push(evidenceCard('⑂',`Git changes · ${git.length}`,git.map(c=>{const sha=c.commit||c.sha||c.hash||c.commit_sha||'';const url=c.url;return `<div class="ev-line"><strong>${historicalLink(url,sha)}</strong><div>${esc(c.subject||c.message||'Commit')}</div><small>${esc(c.file||'')}</small>${c.pull_request_url?historicalLink(c.pull_request_url,'View pull request'):''}</div>`}).join(''),'Git evidence'));
  if(allJiras.length)cards.push(evidenceCard('▣',`JIRA · ${allJiras.length}`,allJiras.map(j=>evidenceLine(j.jira_id,j.summary,j.relationship==='CURRENT_REQUIREMENT'?'Selected JIRA':'Related requirement mention')).join(''),'Requirements'));
  if(rows.length){
   const groups=new Map(),seen=new Set();
@@ -467,7 +515,7 @@ function renderRequirementImpact(r){
  
  let alerts=conflicts.map(c=>`<div class="ev-alert"><strong>${esc(c.attribute||'Mapping rule needs review')}</strong><div>Requirement: ${esc(c.requirement||'')}</div><div>Document: ${esc(c.document_rule||'')}</div></div>`).join('');
  const title=r.jira?.summary||r.input||'Impact analysis';
- return `<div class="ev-dashboard">${requirementImpactHighlights(r)}${!r.operation_evidence?.role_review?proposedOperationCards(r).join(''):''}<div class="ev-heading"><div><h2>${esc(title)}</h2><p>${esc(r.jira?.jira_id||r.input||'')} ${array(r.attributes).map(a=>`<span class="impact-chip">${esc(a)}</span>`).join(' ')}</p></div></div>${alerts?`<section class="ev-attention"><h3>Needs attention</h3>${alerts}</section>`:''}${evidenceGrid(cards)}${!git.length?'<div id="impactGitStatus" class="ci-sub" role="status" aria-live="polite">Git history not yet checked.</div>':''}${qaLookupHtml(r)}${technicalDetails(r)}</div>`;
+ return `<div class="ev-dashboard">${requirementImpactHighlights(r)}${!r.operation_evidence?.role_review?proposedOperationCards(r).join(''):''}<div class="ev-heading"><div><h2>${esc(title)}</h2><p>${jiraTitle(r.jira?.jira_id||r.input||'')} ${array(r.attributes).map(a=>`<span class="impact-chip">${esc(a)}</span>`).join(' ')}</p></div></div>${alerts?`<section class="ev-attention"><h3>Needs attention</h3>${alerts}</section>`:''}${evidenceGrid(cards)}${!git.length?'<div id="impactGitStatus" class="ci-sub" role="status" aria-live="polite">Git history not yet checked.</div>':''}${qaLookupHtml(r)}${technicalDetails(r)}</div>`;
 }
 // Presentation is directed by the backend's validated LLM DSL, never by UI regex.
 // Older ASK stream responses without presentation_plan display every evidence section.
@@ -506,6 +554,56 @@ function attributeEvidenceBanner(r){
  ${row('Unverified API candidates',endpoints(candidates),'No additional candidates')}
  <p class="ci-sub">${esc(array(r.verified_change_jiras).join(', ')||'No verified semantic JIRA changes')}</p></section>`;
 }
+// Server-side historical pagination; retain the existing project-scoped ASK flow.
+function historicalPagination(r){
+ const p=r?.pagination;if(r?.source!=='SYMBOL_JIRA_HISTORY'||!p)return '';
+ const page=Number(p.page),pages=Number(p.total_pages),total=Number(p.total_commits),size=Number(p.page_size);
+ if(![page,pages,total,size].every(Number.isSafeInteger)||page<1||pages<1||size<1)return '';
+ const button=(n,label,disabled=false)=>`<button type="button" data-ci-history-page="${n}" style="padding:4px 8px;min-height:26px;border:1px solid ${n===page?'#60a5fa':'#30475b'};border-radius:5px;background:${n===page?'#234568':'transparent'};opacity:${disabled&&n!==page?0.45:1}" ${disabled?'disabled':''} ${n===page?'aria-current="page"':''}>${esc(label)}</button>`;
+ const numbers=[...new Set([1,...Array.from({length:5},(_,i)=>page+i-2).filter(n=>n>=1&&n<=pages),pages])].sort((a,b)=>a-b);
+ return `<nav aria-label="Historical commit pages" style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:4px 0;line-height:1.4"><span class="ci-sub">Page ${page} of ${pages} · ${total} matching commits</span>${button(page-1,'Previous',page<=1)}${numbers.map((n,i)=>(i&&n>numbers[i-1]+1?'… ':'')+button(n,String(n),n===page)).join('')}${button(page+1,'Next',page>=pages)}</nav>`;
+}
+document.addEventListener('click',event=>{
+ const button=event.target.closest?.('[data-ci-history-page]');if(!button||button.disabled)return;
+ const r=state.result,p=r?.pagination,n=Number(button.dataset.ciHistoryPage);
+ if(state.view!=='ask'||r?.source!=='SYMBOL_JIRA_HISTORY'||!p||!Number.isSafeInteger(n)||n<1||n>p.total_pages||n===p.page||$('run').disabled)return;
+ const base=String(r.query||state.question||'').replace(/\s+page\s+\d+\s*[.!?]?$/i,'').trim();if(!base)return;
+ $('question').value=base+(n===1?'':' Page '+n);run();
+});
+// Group only explicit backend associations; never infer membership from answer text.
+function groupedHistoricalJiras(r,git){
+ const metadata=new Map(array(r.git_commits).map(c=>[c.sha,c]));
+ const commitDate=c=>c?.committed_at||metadata.get(c?.sha)?.committed_at||'';
+ const stamp=c=>Date.parse(commitDate(c))||0;
+ const latest=g=>Math.max(0,...array(g?.commits).map(stamp));
+ const dateLabel=c=>stamp(c)?new Date(stamp(c)).toISOString().replace('T',' ').slice(0,19)+' UTC':'';
+ const groups=Object.entries(git||{}).filter(([key,g])=>jiraKeyPattern.test(key)&&array(g?.commits).some(c=>c?.sha||c?.commit||c?.hash));
+ if(!groups.length)return historicalPagination(r);
+ groups.sort((a,b)=>latest(b[1])-latest(a[1]));
+ const monthGroups=new Map();
+ for(const entry of groups){const ts=latest(entry[1]);const month=ts?new Date(ts).toISOString().slice(0,7):'Date unavailable';if(!monthGroups.has(month))monthGroups.set(month,[]);monthGroups.get(month).push(entry);}
+ const known=[...array(r.jiras),...array(r.historical_jiras),...array(r.jira_issues),...array(r.engineering_evidence?.historical_jiras),...array(r.engineering_evidence?.jira_issues),...(r.jira?[r.jira]:[])];
+ return `<section class="ci-result" style="display:block;white-space:normal;padding:12px;line-height:1.4"><div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:0 0 4px"><h3 style="margin:0;padding:0">Historical JIRA evidence · ${groups.length}</h3><span class="ci-sub" style="margin:0">Newest first ↓</span></div><p class="ci-sub" style="margin:0 0 6px;padding:0">Matching commits returned by the backend; counts are not necessarily complete issue history.</p>${historicalPagination(r)}${[...monthGroups].map(([month,entries],i)=>`<details style="margin:6px 0;padding:0;line-height:1.4;white-space:normal" ${i===0?'open':''}><summary style="cursor:pointer;padding:7px 9px;margin:0;background:#365b80;color:#ffffff;border:1px solid #3b82f6;border-radius:5px;line-height:1.4"><strong>${esc(/^\d{4}-\d{2}$/.test(month)?new Date(month+'-01T00:00:00Z').toLocaleDateString('en-US',{month:'long',year:'numeric',timeZone:'UTC'}):month)}</strong><span class="ev-muted" style="float:right;color:#ffffff">${entries.length} JIRA${entries.length===1?'':'s'}</span></summary><div style="padding:5px 0 0 10px">${entries.map(([key,g])=>{
+  const unique=new Map();for(const c of array(g.commits)){const sha=c?.sha||c?.commit||c?.hash;if(sha&&!unique.has(sha))unique.set(sha,c);}
+  const ordered=[...unique].sort((a,b)=>stamp(b[1])-stamp(a[1]));
+  const newest=ordered[0]?.[1];
+  const patches=new Map();for(const [sha,c] of ordered){const id=c.patch_id||sha;if(!patches.has(id))patches.set(id,[]);patches.get(id).push([sha,c]);}
+  const displayed=[...patches.values()];
+  const record=known.find(j=>(j?.jira_id||j?.jira_key||j?.key)===key)||{};
+  const title=r._jiraSummaries?.[key]||record.summary||record.title||'JIRA title unavailable';
+  return `<details class="ev-technical" style="margin:0 0 5px;padding:0;min-height:0;white-space:normal;line-height:1.4"><summary style="padding:7px 10px;margin:0;min-height:0;cursor:pointer;line-height:1.4"><span style="display:inline-flex;vertical-align:middle;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;width:calc(100% - 22px)"><span>${jiraTitle(key)} · ${unique.size} commit${unique.size===1?'':'s'}${displayed.length<unique.size?' · '+displayed.length+' distinct patch groups':''}</span><span class="ev-muted" style="font-size:12px">${esc(dateLabel(newest))}</span></span><div class="ev-muted" style="margin:2px 0 0 14px;padding:0;line-height:1.4">${esc(title)}</div></summary><template data-ci-lazy>${displayed.map(group=>{const [sha,c]=group[0];return `<div class="ev-line"><strong>${esc(sha.slice(0,12))}</strong><div class="ev-muted">${esc(dateLabel(c))}</div><div>${esc(c.subject||c.message||'Commit')}</div>${historicalLink(c.url||c.commit_url,'Open commit')}${group.length>1?`<div>Equivalent patch commits: ${group.slice(1).map(([id,v])=>historicalLink(v.url||v.commit_url,id.slice(0,12))).join(' · ')}</div>`:''}${c.pull_request_url?' · '+historicalLink(c.pull_request_url,'Open pull request'):''}<details class="ev-technical"><summary>Code evidence</summary><template data-ci-lazy><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(fmt({changed_files:c.changed_files||[],symbol_matches:c.symbol_matches||{},java_files:c.java_files||[],diff_lines:c.diff_lines||[]}))}</pre></template></details></div>`;}).join('')}</template></details>`;
+ }).join('')}</div></details>`).join('')}${historicalPagination(r)}</section>`;
+}
+function historicalExplanation(r,git){
+ if(!/root cause|before and after|why.*fix|why.*resolv/i.test(r.query||''))return '';
+ const commits=Object.values(git).flatMap(g=>array(g.commits));
+ if(!commits.length)return '';
+ return `<section class="ci-result"><h3>Defect explanation and implementation evidence</h3>${commits.map(c=>{
+ const files=array(c.java_files).filter(f=>!f.is_test&&array(f.diff_lines).length);
+ const message=String(c.commit_message||'').trim();
+ return `<div class="ev-line"><strong>${esc(c.subject||'Historical commit')}</strong><h4>Documented root cause and fix rationale</h4><div style="white-space:pre-wrap">${esc(message||'Commit rationale unavailable. The code excerpts below do not independently establish the root cause.')}</div>${files.map(f=>`<h4>${esc(f.file)}</h4><strong>Before — removed lines</strong><pre style="white-space:pre-wrap">${esc(f.diff_lines.filter(l=>l.startsWith('-')).map(l=>l.slice(1)).join('\n')||'No removed lines in excerpt')}</pre><strong>After — added lines</strong><pre style="white-space:pre-wrap">${esc(f.diff_lines.filter(l=>l.startsWith('+')).map(l=>l.slice(1)).join('\n')||'No added lines in excerpt')}</pre>`).join('')}<p class="ci-sub">Commit-authored rationale and partial diff excerpts; runtime behavior and test execution are not independently verified.</p></div>`;
+ }).join('')}</section>`;
+}
 function renderAskEvidence(r){
  if(r?.intent==='JIRA_IMPACT_ANALYSIS'||r?.source==='JIRA_REQUIREMENT_IMPACT')return renderAdaptiveImpact(r);
  if(r?.source==='MAPPING_DOCUMENT_EVIDENCE'&&askPresentation(r).primary.has('mappings'))return `<div class="ev-dashboard">${mappingContent(r)}${technicalDetails(r)}</div>`;
@@ -522,8 +620,10 @@ function renderAskEvidence(r){
   const focus=presentation.all?'all':'selected';
  const cards=[];const related=[];
  const put=(kind,html)=>{if(presentation.all||presentation.primary.has(kind))cards.push(html);else related.push(html)};
- if(commitKeys.length)put('code',evidenceCard('⑂',`Git changes · ${commitKeys.length}`,commitKeys.map(k=>{const c=commits.find(c=>(c.commit||c.sha||c.hash)===k)||{};const url=urls.find(u=>u.endsWith(k));return `<div class="ev-line"><strong>${esc(k.slice(0,12))}</strong><div>${esc(c.subject||c.message||'Commit found in engineering evidence')}</div>${url?`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">Open commit ↗</a>`:''}</div>`}).join(''),'Commit evidence'));
- if(jiraKeys.length){
+ const grouped=groupedHistoricalJiras(r,git);
+ if(grouped){if(presentation.all||presentation.primary.has('jira')||presentation.primary.has('code'))cards.push(grouped);else related.push(grouped);}
+ if(!grouped&&commitKeys.length)put('code',evidenceCard('⑂',`Git changes · ${commitKeys.length}`,commitKeys.map(k=>{const c=commits.find(c=>(c.commit||c.sha||c.hash)===k)||{};const url=urls.find(u=>u.endsWith(k));return `<div class="ev-line"><strong>${esc(k.slice(0,12))}</strong><div>${esc(c.subject||c.message||'Commit found in engineering evidence')}</div>${url?`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">Open commit ↗</a>`:''}</div>`}).join(''),'Commit evidence'));
+ if(!grouped&&jiraKeys.length){
   const known=[...array(r.historical_jiras),...array(r.jiras),...array(r.jira_issues),...array(engineering.historical_jiras),...array(engineering.jira_issues),...(r.jira?[r.jira]:[])];
   const lookup=r._jiraSummaries||{};
   put('jira',evidenceCard('▣',`JIRA · ${jiraKeys.length}`,jiraKeys.map(k=>{
@@ -543,7 +643,7 @@ function renderAskEvidence(r){
  const focusLabel=[...presentation.primary].join(', ')||'requested evidence';
  const focusNotice=focus!=='all'&&!cards.length?notice(`No structured ${focusLabel?.toLowerCase()||'requested'} was returned for this question. Other retrieved evidence is available below.`):'';
  const relatedHtml=focus!=='all'&&related.length?`<details class="ev-technical"><summary>Related evidence · ${related.length} section${related.length===1?'':'s'}</summary>${evidenceGrid(related)}</details>`:'';
- return `<div class="ev-dashboard">${focusNotice}${cards.length?evidenceGrid(cards):focus==='all'?notice('No evidence was returned.'):''}${relatedHtml}${rows.length&&(presentation.all||presentation.primary.has('mappings'))?`<details class="ev-technical"><summary>Mapping source, target and transformation details</summary>${mappingContent(r)}</details>`:''}${body&&cards.length?`<details class="ev-technical"><summary>Full analysis text</summary><div class="ev-readable" style="padding:14px">${findLinks(body.replace(/^#{1,6}\s*/gm,'').replace(/\*\*/g,''))}</div></details>`:''}${technicalDetails(r)}</div>`;
+ return `<div class="ev-dashboard">${historicalExplanation(r,git)}${focusNotice}${cards.length?evidenceGrid(cards):focus==='all'?notice('No evidence was returned.'):''}${relatedHtml}${rows.length&&(presentation.all||presentation.primary.has('mappings'))?`<details class="ev-technical"><summary>Mapping source, target and transformation details</summary>${mappingContent(r)}</details>`:''}${body&&cards.length?`<details class="ev-technical"><summary>Full analysis text</summary><div class="ev-readable" style="padding:14px">${findLinks(body.replace(/^#{1,6}\s*/gm,'').replace(/\*\*/g,''))}</div></details>`:''}${technicalDetails(r)}</div>`;
 }
 
 function gitContent(r){
@@ -1065,3 +1165,11 @@ ciBindClick('newAnalysis',()=>{if(ciQuestion)ciQuestion.value='';state.result=nu
 ciBindClick('clearRecent',()=>{state.recent=[];try{localStorage.removeItem('ci_recent')}catch{}renderRecent()});
 ciBindClick('export',()=>{if(!state.result)return toast('No evidence to export');const b=new Blob([JSON.stringify(state.result,null,2)],{type:'application/json'}),a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='codeintelligence-evidence.json';a.click();URL.revokeObjectURL(a.href)});
 document.querySelectorAll('#nav button').forEach(b=>b.onclick=()=>loadView(b.dataset.view));if($('workspaceMenu'))$('workspaceMenu').onchange=()=>{if($('workspaceMenu').value)loadView($('workspaceMenu').value);$('workspaceMenu').value=''};document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>showTab(b.dataset.tab));document.querySelectorAll('[data-open]').forEach(b=>b.onclick=()=>loadView(b.dataset.open));document.querySelectorAll('[data-tab-jump]').forEach(b=>b.onclick=()=>{loadView('ask');showTab(b.dataset.tabJump)});document.querySelectorAll('[data-question]').forEach(b=>b.onclick=()=>{$('question').value=b.dataset.question;run()});try{state.recent=JSON.parse(localStorage.getItem('ci_recent')||'[]')}catch{}renderRecent();renderAnswer({answer:'Ask a question to retrieve live CodeIntelligence evidence.'});ciWorkspaceState('Select a project to begin');setVisible('insightsPanel',false);updateProjectGate();check();
+
+// Hydrate newly rendered evidence without blocking ASK or changing analysis results.
+const ciJiraObserver=new MutationObserver(()=>{void hydrateJiraLinks();});
+ciJiraObserver.observe(document.body,{childList:true,subtree:true});
+void hydrateJiraLinks();
+
+// Materialize collapsed historical evidence only when opened.
+document.addEventListener("toggle",event=>{const d=event.target;if(!(d instanceof HTMLDetailsElement)||!d.open)return;const template=Array.from(d.children).find(x=>x.matches("template[data-ci-lazy]"));if(template){template.replaceWith(template.content.cloneNode(true));}},true);
