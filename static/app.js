@@ -115,10 +115,23 @@ async function syncSelectedProject(){
  const selected=state.project, btn=$('syncProjectBtn'),status=$('syncProjectStatus');
  btn.dataset.busy='true';btn.disabled=true;status.textContent='Checking sources…';ciWorkspaceState('Synchronizing project knowledge','running');
  try{
+  status.textContent='Checking historical Git index…';
+  let history=await api('/api/projects/history-sync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({project_path:selected})});
+  while(history.status==='RUNNING'){
+   if(state.project!==selected){status.textContent='Historical indexing continues for previous project';return}
+   status.textContent=`Historical indexing in progress (${history.provider})…`;
+   await new Promise(resolve=>setTimeout(resolve,2000));
+   if(state.project!==selected)return;
+   history=await api('/api/projects/history-sync');
+  }
+  if(history.status!=='READY')throw Error(history.error||'Historical indexing did not complete; click Sync Project again.');
+  const historyMessage=`History: ${history.provider} · ${history.reused?'reused':'updated'} · ${(history.bytes/1048576).toFixed(2)} MiB`;
+  status.textContent=historyMessage;
+  ciLiveStep(historyMessage,'done');
   const data=await api('/api/knowledge-sync/status');
   const sources=Array.isArray(data.sources)?data.sources:[];
   const eligible=sources.filter(x=>x.enabled===true&&normalizeProjectPath(x.project_path)===normalizeProjectPath(selected));
-  if(!eligible.length){status.textContent='No enabled sources for this project';ciWorkspaceState('No enabled sources for this project','warning');toast('Configure project-scoped sources in Knowledge Hub first.');return}
+
   if(state.project!==selected){status.textContent='Project changed; sync cancelled';return}
   let ok=0,skipped=0,changed=0;const errors=[];
   for(const source of eligible){
@@ -131,7 +144,7 @@ async function syncSelectedProject(){
    }catch(e){errors.push((source.name||source.id)+': '+e.message)}
   }
   if(state.project!==selected){status.textContent='Sync finished for previous project';return}
-  status.textContent=errors.length?`Sync: ${ok}/${eligible.length} sources succeeded`:`✓ ${ok} sources synced · ${changed} changed · ${skipped} unchanged`;
+  status.textContent=historyMessage+' · '+(errors.length?`Sync: ${ok}/${eligible.length} sources succeeded`:`✓ ${ok} sources synced · ${changed} changed · ${skipped} unchanged`);
   if(errors.length)toast('Sync errors: '+errors.join('; '));
   else toast('Project knowledge synchronized. Run ASK again to refresh evidence.');
   // Never reuse stale investigation evidence after a sync.
@@ -572,37 +585,24 @@ document.addEventListener('click',event=>{
 });
 // Group only explicit backend associations; never infer membership from answer text.
 function groupedHistoricalJiras(r,git){
- const metadata=new Map(array(r.git_commits).map(c=>[c.sha,c]));
- const commitDate=c=>c?.committed_at||metadata.get(c?.sha)?.committed_at||'';
- const stamp=c=>Date.parse(commitDate(c))||0;
+ const stamp=c=>Date.parse(c?.committed_at||'')||0;
  const latest=g=>Math.max(0,...array(g?.commits).map(stamp));
- const dateLabel=c=>stamp(c)?new Date(stamp(c)).toISOString().replace('T',' ').slice(0,19)+' UTC':'';
+ const dateLabel=c=>c?.committed_at?new Date(c.committed_at).toISOString().replace('T',' ').slice(0,19)+' UTC':'';
  const groups=Object.entries(git||{}).filter(([key,g])=>jiraKeyPattern.test(key)&&array(g?.commits).some(c=>c?.sha||c?.commit||c?.hash));
  if(!groups.length)return historicalPagination(r);
  groups.sort((a,b)=>latest(b[1])-latest(a[1]));
- const monthGroups=new Map();
- for(const entry of groups){const ts=latest(entry[1]);const month=ts?new Date(ts).toISOString().slice(0,7):'Date unavailable';if(!monthGroups.has(month))monthGroups.set(month,[]);monthGroups.get(month).push(entry);}
+ let previousMonth=null;
  const known=[...array(r.jiras),...array(r.historical_jiras),...array(r.jira_issues),...array(r.engineering_evidence?.historical_jiras),...array(r.engineering_evidence?.jira_issues),...(r.jira?[r.jira]:[])];
- return `<section class="ci-result" style="display:block;white-space:normal;padding:12px;line-height:1.4"><div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:0 0 4px"><h3 style="margin:0;padding:0">Historical JIRA evidence · ${groups.length}</h3><span class="ci-sub" style="margin:0">Newest first ↓</span></div><p class="ci-sub" style="margin:0 0 6px;padding:0">Matching commits returned by the backend; counts are not necessarily complete issue history.</p>${historicalPagination(r)}${[...monthGroups].map(([month,entries],i)=>`<details style="margin:6px 0;padding:0;line-height:1.4;white-space:normal" ${i===0?'open':''}><summary style="cursor:pointer;padding:7px 9px;margin:0;background:#365b80;color:#ffffff;border:1px solid #3b82f6;border-radius:5px;line-height:1.4"><strong>${esc(/^\d{4}-\d{2}$/.test(month)?new Date(month+'-01T00:00:00Z').toLocaleDateString('en-US',{month:'long',year:'numeric',timeZone:'UTC'}):month)}</strong><span class="ev-muted" style="float:right;color:#ffffff">${entries.length} JIRA${entries.length===1?'':'s'}</span></summary><div style="padding:5px 0 0 10px">${entries.map(([key,g])=>{
+ return `<section class="ci-result" style="display:block;white-space:normal;padding:12px;line-height:1.4"><div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:0 0 4px"><h3 style="margin:0;padding:0">Historical JIRA evidence · ${groups.length}</h3><span class="ci-sub" style="margin:0">Newest first ↓</span></div><p class="ci-sub" style="margin:0 0 6px;padding:0">Matching commits returned by the backend; counts are not necessarily complete issue history.</p>${historicalPagination(r)}${groups.map(([key,g])=>{
   const unique=new Map();for(const c of array(g.commits)){const sha=c?.sha||c?.commit||c?.hash;if(sha&&!unique.has(sha))unique.set(sha,c);}
   const ordered=[...unique].sort((a,b)=>stamp(b[1])-stamp(a[1]));
   const newest=ordered[0]?.[1];
-  const patches=new Map();for(const [sha,c] of ordered){const id=c.patch_id||sha;if(!patches.has(id))patches.set(id,[]);patches.get(id).push([sha,c]);}
-  const displayed=[...patches.values()];
+  const month=newest?.committed_at?newest.committed_at.slice(0,7):'Date unavailable';
+  const heading=month!==previousMonth?`<h4 style="margin:12px 0 5px;padding:0;font-size:13px;line-height:1.4">${esc(/^\d{4}-\d{2}$/.test(month)?new Date(month+'-01T00:00:00Z').toLocaleDateString('en-US',{month:'long',year:'numeric',timeZone:'UTC'}):month)}</h4>`:'';previousMonth=month;
   const record=known.find(j=>(j?.jira_id||j?.jira_key||j?.key)===key)||{};
   const title=r._jiraSummaries?.[key]||record.summary||record.title||'JIRA title unavailable';
-  return `<details class="ev-technical" style="margin:0 0 5px;padding:0;min-height:0;white-space:normal;line-height:1.4"><summary style="padding:7px 10px;margin:0;min-height:0;cursor:pointer;line-height:1.4"><span style="display:inline-flex;vertical-align:middle;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;width:calc(100% - 22px)"><span>${jiraTitle(key)} · ${unique.size} commit${unique.size===1?'':'s'}${displayed.length<unique.size?' · '+displayed.length+' distinct patch groups':''}</span><span class="ev-muted" style="font-size:12px">${esc(dateLabel(newest))}</span></span><div class="ev-muted" style="margin:2px 0 0 14px;padding:0;line-height:1.4">${esc(title)}</div></summary><template data-ci-lazy>${displayed.map(group=>{const [sha,c]=group[0];return `<div class="ev-line"><strong>${esc(sha.slice(0,12))}</strong><div class="ev-muted">${esc(dateLabel(c))}</div><div>${esc(c.subject||c.message||'Commit')}</div>${historicalLink(c.url||c.commit_url,'Open commit')}${group.length>1?`<div>Equivalent patch commits: ${group.slice(1).map(([id,v])=>historicalLink(v.url||v.commit_url,id.slice(0,12))).join(' · ')}</div>`:''}${c.pull_request_url?' · '+historicalLink(c.pull_request_url,'Open pull request'):''}<details class="ev-technical"><summary>Code evidence</summary><template data-ci-lazy><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(fmt({changed_files:c.changed_files||[],symbol_matches:c.symbol_matches||{},java_files:c.java_files||[],diff_lines:c.diff_lines||[]}))}</pre></template></details></div>`;}).join('')}</template></details>`;
- }).join('')}</div></details>`).join('')}${historicalPagination(r)}</section>`;
-}
-function historicalExplanation(r,git){
- if(!/root cause|before and after|why.*fix|why.*resolv/i.test(r.query||''))return '';
- const commits=Object.values(git).flatMap(g=>array(g.commits));
- if(!commits.length)return '';
- return `<section class="ci-result"><h3>Defect explanation and implementation evidence</h3>${commits.map(c=>{
- const files=array(c.java_files).filter(f=>!f.is_test&&array(f.diff_lines).length);
- const message=String(c.commit_message||'').trim();
- return `<div class="ev-line"><strong>${esc(c.subject||'Historical commit')}</strong><h4>Documented root cause and fix rationale</h4><div style="white-space:pre-wrap">${esc(message||'Commit rationale unavailable. The code excerpts below do not independently establish the root cause.')}</div>${files.map(f=>`<h4>${esc(f.file)}</h4><strong>Before — removed lines</strong><pre style="white-space:pre-wrap">${esc(f.diff_lines.filter(l=>l.startsWith('-')).map(l=>l.slice(1)).join('\n')||'No removed lines in excerpt')}</pre><strong>After — added lines</strong><pre style="white-space:pre-wrap">${esc(f.diff_lines.filter(l=>l.startsWith('+')).map(l=>l.slice(1)).join('\n')||'No added lines in excerpt')}</pre>`).join('')}<p class="ci-sub">Commit-authored rationale and partial diff excerpts; runtime behavior and test execution are not independently verified.</p></div>`;
- }).join('')}</section>`;
+  return `${heading}<details class="ev-technical" style="margin:0 0 5px;padding:0;min-height:0;white-space:normal;line-height:1.4"><summary style="padding:7px 10px;margin:0;min-height:0;cursor:pointer;line-height:1.4"><span style="display:inline-flex;vertical-align:middle;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;width:calc(100% - 22px)"><span>${jiraTitle(key)} · ${unique.size} commit${unique.size===1?'':'s'}</span><span class="ev-muted" style="font-size:12px">${esc(dateLabel(newest))}</span></span><div class="ev-muted" style="margin:2px 0 0 14px;padding:0;line-height:1.4">${esc(title)}</div></summary><template data-ci-lazy>${ordered.map(([sha,c])=>`<div class="ev-line"><strong>${esc(sha.slice(0,12))}</strong><div class="ev-muted">${esc(dateLabel(c))}</div><div>${esc(c.subject||c.message||'Commit')}</div>${historicalLink(c.url||c.commit_url,'Open commit')}${c.pull_request_url?' · '+historicalLink(c.pull_request_url,'Open pull request'):''}<details class="ev-technical"><summary>Code evidence</summary><template data-ci-lazy><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(fmt({changed_files:c.changed_files||[],symbol_matches:c.symbol_matches||{},java_files:c.java_files||[],diff_lines:c.diff_lines||[]}))}</pre></template></details></div>`).join('')}</template></details>`;
+ }).join('')}${historicalPagination(r)}</section>`;
 }
 function renderAskEvidence(r){
  if(r?.intent==='JIRA_IMPACT_ANALYSIS'||r?.source==='JIRA_REQUIREMENT_IMPACT')return renderAdaptiveImpact(r);
@@ -643,7 +643,7 @@ function renderAskEvidence(r){
  const focusLabel=[...presentation.primary].join(', ')||'requested evidence';
  const focusNotice=focus!=='all'&&!cards.length?notice(`No structured ${focusLabel?.toLowerCase()||'requested'} was returned for this question. Other retrieved evidence is available below.`):'';
  const relatedHtml=focus!=='all'&&related.length?`<details class="ev-technical"><summary>Related evidence · ${related.length} section${related.length===1?'':'s'}</summary>${evidenceGrid(related)}</details>`:'';
- return `<div class="ev-dashboard">${historicalExplanation(r,git)}${focusNotice}${cards.length?evidenceGrid(cards):focus==='all'?notice('No evidence was returned.'):''}${relatedHtml}${rows.length&&(presentation.all||presentation.primary.has('mappings'))?`<details class="ev-technical"><summary>Mapping source, target and transformation details</summary>${mappingContent(r)}</details>`:''}${body&&cards.length?`<details class="ev-technical"><summary>Full analysis text</summary><div class="ev-readable" style="padding:14px">${findLinks(body.replace(/^#{1,6}\s*/gm,'').replace(/\*\*/g,''))}</div></details>`:''}${technicalDetails(r)}</div>`;
+ return `<div class="ev-dashboard">${focusNotice}${cards.length?evidenceGrid(cards):focus==='all'?notice('No evidence was returned.'):''}${relatedHtml}${rows.length&&(presentation.all||presentation.primary.has('mappings'))?`<details class="ev-technical"><summary>Mapping source, target and transformation details</summary>${mappingContent(r)}</details>`:''}${body&&cards.length?`<details class="ev-technical"><summary>Full analysis text</summary><div class="ev-readable" style="padding:14px">${findLinks(body.replace(/^#{1,6}\s*/gm,'').replace(/\*\*/g,''))}</div></details>`:''}${technicalDetails(r)}</div>`;
 }
 
 function gitContent(r){
