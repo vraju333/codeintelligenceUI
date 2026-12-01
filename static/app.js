@@ -128,6 +128,16 @@ async function syncSelectedProject(){
   const historyMessage=`History: ${history.provider} · ${history.reused?'reused':'updated'} · ${(history.bytes/1048576).toFixed(2)} MiB`;
   status.textContent=historyMessage;
   ciLiveStep(historyMessage,'done');
+  let sourceIndex=await api('/api/rag/index/start',{method:'POST'});
+  while(sourceIndex.status==='RUNNING'){
+   if(state.project!==selected)return;
+   status.textContent=`Source indexing: ${sourceIndex.stage||'queued'} · ${sourceIndex.files_processed||0}/${sourceIndex.total_files||'?'} files · ${sourceIndex.chunks||0} chunks`;
+   await new Promise(resolve=>setTimeout(resolve,2000));
+   if(state.project!==selected)return;
+   sourceIndex=await api('/api/rag/index/status');
+  }
+  if(sourceIndex.status!=='READY')throw Error(sourceIndex.error||'Source indexing failed');
+  ciLiveStep(`Source index: ${sourceIndex.index_status} · ${sourceIndex.chunks} chunks`,'done');
   const data=await api('/api/knowledge-sync/status');
   const sources=Array.isArray(data.sources)?data.sources:[];
   const eligible=sources.filter(x=>x.enabled===true&&normalizeProjectPath(x.project_path)===normalizeProjectPath(selected));
