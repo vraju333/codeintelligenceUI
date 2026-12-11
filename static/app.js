@@ -72,7 +72,7 @@ function projectBody(opts){
 function updateProjectGate(){
  const ready=Boolean(state.project);
  const bar=$('ciProjectTop');if(bar){bar.classList.toggle('ci-ready',ready);$('ciProjectStatus').textContent=ready?'● Active':'● Required';}
- document.querySelectorAll('#nav button, #workspaceMenu, #newAnalysis, [data-open], [data-question], [data-recent], #followupSend, #export, #clearRecent').forEach(el=>{el.disabled=!ready});
+ document.querySelectorAll('#nav button[data-view], #workspaceMenu, #newAnalysis, [data-open], [data-question], [data-recent], #followupSend, #export, #clearRecent').forEach(el=>{el.disabled=!ready});
  ['run','question','followup'].forEach(id=>{const el=$(id);if(el)el.disabled=!ready});
  const syncBtn=$('syncProjectBtn');if(syncBtn)syncBtn.disabled=!ready||syncBtn.dataset.busy==='true';
 }
@@ -113,21 +113,12 @@ async function mappingDocumentProjectPath(){
 async function syncSelectedProject(){
  if(!requireProject())return;
  const selected=state.project, btn=$('syncProjectBtn'),status=$('syncProjectStatus');
+ if(btn.dataset.busy==='true')return;
  btn.dataset.busy='true';btn.disabled=true;status.textContent='Checking sources…';ciWorkspaceState('Synchronizing project knowledge','running');
  try{
-  status.textContent='Checking historical Git index…';
-  let history=await api('/api/projects/history-sync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({project_path:selected})});
-  while(history.status==='RUNNING'){
-   if(state.project!==selected){status.textContent='Historical indexing continues for previous project';return}
-   status.textContent=`Historical indexing in progress (${history.provider})…`;
-   await new Promise(resolve=>setTimeout(resolve,2000));
-   if(state.project!==selected)return;
-   history=await api('/api/projects/history-sync');
-  }
-  if(history.status!=='READY')throw Error(history.error||'Historical indexing did not complete; click Sync Project again.');
-  const historyMessage=`History: ${history.provider} · ${history.reused?'reused':'updated'} · ${(history.bytes/1048576).toFixed(2)} MiB`;
-  status.textContent=historyMessage;
-  ciLiveStep(historyMessage,'done');
+  status.textContent='Refreshing source code index…';
+  await api('/api/projects/select',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({project_path:selected})});
+  if(state.project!==selected)return;
   let sourceIndex=await api('/api/rag/index/start',{method:'POST'});
   while(sourceIndex.status==='RUNNING'){
    if(state.project!==selected)return;
@@ -136,8 +127,9 @@ async function syncSelectedProject(){
    if(state.project!==selected)return;
    sourceIndex=await api('/api/rag/index/status');
   }
+  if(state.project!==selected)return;
   if(sourceIndex.status!=='READY')throw Error(sourceIndex.error||'Source indexing failed');
-  ciLiveStep(`Source index: ${sourceIndex.index_status} · ${sourceIndex.chunks} chunks`,'done');
+  ciLiveStep(`Source index: ${sourceIndex.index_status||'READY'} · ${sourceIndex.chunks??0} chunks`,'done');
   const data=await api('/api/knowledge-sync/status');
   const sources=Array.isArray(data.sources)?data.sources:[];
   const eligible=sources.filter(x=>x.enabled===true&&normalizeProjectPath(x.project_path)===normalizeProjectPath(selected));
@@ -154,6 +146,20 @@ async function syncSelectedProject(){
    }catch(e){errors.push((source.name||source.id)+': '+e.message)}
   }
   if(state.project!==selected){status.textContent='Sync finished for previous project';return}
+  status.textContent='Checking historical Git index…';
+  let history=await api('/api/projects/history-sync',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({project_path:selected})});
+  while(history.status==='RUNNING'){
+   if(state.project!==selected){status.textContent='Historical indexing continues for previous project';return}
+   status.textContent=`Historical indexing in progress (${history.provider})…`;
+   await new Promise(resolve=>setTimeout(resolve,2000));
+   if(state.project!==selected)return;
+   history=await api('/api/projects/history-sync');
+  }
+  if(history.status!=='READY')throw Error(history.error||('Historical indexing status: '+history.status+(history.error_type?' ('+history.error_type+')':'')+'; click Sync project again.'));
+  if(state.project!==selected)return;
+  const historyMessage=`History: ${history.provider||'Git'} · ${history.reused?'reused':'updated'}`+(Number.isFinite(history.bytes)?` · ${(history.bytes/1048576).toFixed(2)} MiB`:'');
+  status.textContent=historyMessage;
+  ciLiveStep(historyMessage,'done');
   status.textContent=historyMessage+' · '+(errors.length?`Sync: ${ok}/${eligible.length} sources succeeded`:`✓ ${ok} sources synced · ${changed} changed · ${skipped} unchanged`);
   if(errors.length)toast('Sync errors: '+errors.join('; '));
   else toast('Project knowledge synchronized. Run ASK again to refresh evidence.');
@@ -163,10 +169,11 @@ async function syncSelectedProject(){
   ciLiveReset(selected);
   await loadView(state.view);
   // Always render a durable, nonempty workspace after sync; do not depend on a tab click.
+  if(state.project!==selected)return;
   if(state.view==='ask')restoreAskAfterSync(selected,ok,eligible.length,changed,skipped,errors);
   else ciWorkspaceState(errors.length?'Sync completed with errors':'Project knowledge synchronized','done');
 
- }catch(e){status.textContent='Sync failed';ciWorkspaceState('Sync failed: '+e.message,'error');toast(e.message)}
+ }catch(e){if(state.project!==selected)return;status.textContent='Sync failed';ciWorkspaceState('Sync failed: '+e.message,'error');toast(e.message)}
  finally{btn.dataset.busy='false';updateProjectGate()}
 }
 // Persistent investigation workspace, visible even before the first agent event.
@@ -593,25 +600,37 @@ document.addEventListener('click',event=>{
  const base=String(r.query||state.question||'').replace(/\s+page\s+\d+\s*[.!?]?$/i,'').trim();if(!base)return;
  $('question').value=base+(n===1?'':' Page '+n);run();
 });
+// Normalize Git-only history for presentation; subject keys are mentions, not verified links.
+function historicalGroups(r,git){
+ if(r?.source!=='GIT_SYMBOL_HISTORY')return git;
+ const groups=Object.create(null);
+ for(const [key,g] of Object.entries(git||{}))for(const c of array(g?.commits)){
+  const keys=jiraKeyPattern.test(key)?[key]:[...new Set(String(c.subject||c.message||'').match(/\b[A-Z][A-Z0-9_]*-\d+\b/g)||[])];
+  for(const k of keys.length?keys:['GIT']) (groups[k]??={commits:[]}).commits.push(c);
+ }
+ return groups;
+}
 // Group only explicit backend associations; never infer membership from answer text.
 function groupedHistoricalJiras(r,git){
  const stamp=c=>Date.parse(c?.committed_at||'')||0;
  const latest=g=>Math.max(0,...array(g?.commits).map(stamp));
- const dateLabel=c=>c?.committed_at?new Date(c.committed_at).toISOString().replace('T',' ').slice(0,19)+' UTC':'';
- const groups=Object.entries(git||{}).filter(([key,g])=>jiraKeyPattern.test(key)&&array(g?.commits).some(c=>c?.sha||c?.commit||c?.hash));
+ const dateLabel=c=>stamp(c)?new Date(c.committed_at).toISOString().replace('T',' ').slice(0,19)+' UTC':'';
+ const groups=Object.entries(historicalGroups(r,git)||{}).filter(([key,g])=>(jiraKeyPattern.test(key)||(r.source==='GIT_SYMBOL_HISTORY'&&key==='GIT'))&&array(g?.commits).some(c=>c?.sha||c?.commit||c?.hash));
  if(!groups.length)return historicalPagination(r);
  groups.sort((a,b)=>latest(b[1])-latest(a[1]));
  let previousMonth=null;
  const known=[...array(r.jiras),...array(r.historical_jiras),...array(r.jira_issues),...array(r.engineering_evidence?.historical_jiras),...array(r.engineering_evidence?.jira_issues),...(r.jira?[r.jira]:[])];
- return `<section class="ci-result" style="display:block;white-space:normal;padding:12px;line-height:1.4"><div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:0 0 4px"><h3 style="margin:0;padding:0">Historical JIRA evidence · ${groups.length}</h3><span class="ci-sub" style="margin:0">Newest first ↓</span></div><p class="ci-sub" style="margin:0 0 6px;padding:0">Matching commits returned by the backend; counts are not necessarily complete issue history.</p>${historicalPagination(r)}${groups.map(([key,g])=>{
+ return `<section class="ci-result" style="display:block;white-space:normal;padding:12px;line-height:1.4"><div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:0 0 4px"><h3 style="margin:0;padding:0">Historical evidence · ${new Set(groups.flatMap(([,g])=>array(g.commits).map(c=>c.sha||c.commit||c.hash).filter(Boolean))).size} commits</h3><span class="ci-sub" style="margin:0">Newest first ↓</span></div><p class="ci-sub" style="margin:0 0 6px;padding:0">${r.source==='GIT_SYMBOL_HISTORY'?'JIRA keys are inferred from commit subjects, not verified issue links. ':''}Matching commits returned by the backend; counts are not necessarily complete issue history.</p>${historicalPagination(r)}${groups.map(([key,g])=>{
   const unique=new Map();for(const c of array(g.commits)){const sha=c?.sha||c?.commit||c?.hash;if(sha&&!unique.has(sha))unique.set(sha,c);}
   const ordered=[...unique].sort((a,b)=>stamp(b[1])-stamp(a[1]));
   const newest=ordered[0]?.[1];
   const month=newest?.committed_at?newest.committed_at.slice(0,7):'Date unavailable';
   const heading=month!==previousMonth?`<h4 style="margin:12px 0 5px;padding:0;font-size:13px;line-height:1.4">${esc(/^\d{4}-\d{2}$/.test(month)?new Date(month+'-01T00:00:00Z').toLocaleDateString('en-US',{month:'long',year:'numeric',timeZone:'UTC'}):month)}</h4>`:'';previousMonth=month;
   const record=known.find(j=>(j?.jira_id||j?.jira_key||j?.key)===key)||{};
-  const title=r._jiraSummaries?.[key]||record.summary||record.title||'JIRA title unavailable';
-  return `${heading}<details class="ev-technical" style="margin:0 0 5px;padding:0;min-height:0;white-space:normal;line-height:1.4"><summary style="padding:7px 10px;margin:0;min-height:0;cursor:pointer;line-height:1.4"><span style="display:inline-flex;vertical-align:middle;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;width:calc(100% - 22px)"><span>${jiraTitle(key)} · ${unique.size} commit${unique.size===1?'':'s'}</span><span class="ev-muted" style="font-size:12px">${esc(dateLabel(newest))}</span></span><div class="ev-muted" style="margin:2px 0 0 14px;padding:0;line-height:1.4">${esc(title)}</div></summary><template data-ci-lazy>${ordered.map(([sha,c])=>`<div class="ev-line"><strong>${esc(sha.slice(0,12))}</strong><div class="ev-muted">${esc(dateLabel(c))}</div><div>${esc(c.subject||c.message||'Commit')}</div>${historicalLink(c.url||c.commit_url,'Open commit')}${c.pull_request_url?' · '+historicalLink(c.pull_request_url,'Open pull request'):''}<details class="ev-technical"><summary>Code evidence</summary><template data-ci-lazy><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(fmt({changed_files:c.changed_files||[],symbol_matches:c.symbol_matches||{},java_files:c.java_files||[],diff_lines:c.diff_lines||[]}))}</pre></template></details></div>`).join('')}</template></details>`;
+  const indexed=r._jiraSummaries?.[key]||record.summary||(record.metadata_available!==false?record.title:'');
+  const title=key==='GIT'?'No JIRA key in commit subject':indexed||('Git subject (JIRA metadata unavailable): '+(newest?.subject||record.title||'Unavailable'));
+  const patchCounts=new Map();for(const [,c] of ordered)if(c.patch_id)patchCounts.set(c.patch_id,(patchCounts.get(c.patch_id)||0)+1);
+  return `${heading}<details class="ev-technical" style="margin:0 0 5px;padding:0;min-height:0;white-space:normal;line-height:1.4"><summary style="padding:7px 10px;margin:0;min-height:0;cursor:pointer;line-height:1.4"><span style="display:inline-flex;vertical-align:middle;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;width:calc(100% - 22px)"><span>${key==='GIT'?'Commits without JIRA association':jiraTitle(key)} · ${unique.size} commit${unique.size===1?'':'s'}</span><span class="ev-muted" style="font-size:12px">${esc(dateLabel(newest))}</span></span><div class="ev-muted" style="margin:2px 0 0 14px;padding:0;line-height:1.4">${esc(title)}</div></summary><template data-ci-lazy>${ordered.map(([sha,c])=>`<div class="ev-line"><strong>${esc(sha.slice(0,12))}</strong><div class="ev-muted">${esc(dateLabel(c))}</div><div>${esc(c.subject||c.message||'Commit')}</div>${c.patch_id&&patchCounts.get(c.patch_id)>1?'<div class="ev-muted">Equivalent patch; individual commit retained</div>':''}${historicalLink(c.url||c.commit_url,'Open commit')}${c.pull_request_url?' · '+historicalLink(c.pull_request_url,'Open pull request'):''}<details class="ev-technical"><summary>Code evidence</summary><template data-ci-lazy><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(fmt({changed_files:c.changed_files||[],symbol_matches:c.symbol_matches||{},java_files:c.java_files||[],diff_lines:c.diff_lines||[]}))}</pre></template></details></div>`).join('')}</template></details>`;
  }).join('')}${historicalPagination(r)}</section>`;
 }
 function renderAskEvidence(r){
@@ -678,7 +697,7 @@ function executionSummary(r){
   return [['done',`Understood as: mapping search for ${r.attribute||'requested attribute'}`],['done',`Evidence: Knowledge Hub · ${docs.length} document(s) · ${rows.length} mapping row(s)`],['done','Source: imported mapping evidence']];
  }
  const info=[['done',`Response source: ${r.source||r.status||'ASK backend'}`]];
- if(hasData(r.git_commit_evidence))info.push(['done',`Historical Git evidence · ${Object.keys(r.git_commit_evidence).length} JIRA reference(s)`]);
+ if(hasData(r.git_commit_evidence))info.push(['done',`Historical Git evidence · ${Object.keys(historicalGroups(r,r.git_commit_evidence)).filter(k=>jiraKeyPattern.test(k)).length} JIRA reference(s)`]);
  info.push(['done','Evidence rendered from backend response']);return info;
 }
 function bindImpactFocusButtons(){
@@ -703,7 +722,7 @@ function renderAnswer(r){
  state.result=r;
  const mapping=resultKind(r)==='mapping';
  const commits=Object.values(r.git_commit_evidence||{}).flatMap(v=>v?.commits||[]);
- const jiraKeys=Object.keys(r.git_commit_evidence||{});
+ const jiraKeys=Object.keys(historicalGroups(r,r.git_commit_evidence)||{}).filter(k=>jiraKeyPattern.test(k));
  const qa=evidenceCount(r);
  const rows=r.mapping_rows||[],docs=r.mapping_documents||[];
  const scenarioData=r.scenarios||r.affected_scenarios||r.business_scenarios;
@@ -1098,7 +1117,7 @@ else if(view==='releases'){html+=`<div class="field"><input id="releaseKey" valu
 else if(view==='tests'){html+=baselineCapturePanel();html+=`<div class="field"><input id="testQuery" value="test data for countryCode please"><button id="testSearch" class="primary">Retrieve QA evidence</button></div><div id="testResults"></div>${notice('Imported test plans and separately recorded execution evidence are distinguished by the backend.')}`}
 else if(view==='evaluation'){const health=await api('/health');const status=await api('/api/storage/status');html+=`<details open><summary>Backend health</summary><div class="evidence">${esc(fmt(health))}</div></details><details open><summary>Persistence status</summary><div class="evidence">${esc(fmt(status))}</div></details>${notice('No accuracy percentage is invented; use your existing RAG evaluation endpoints for measured metrics.')}`}
 }catch(e){html+=notice(e.message)}if(epoch!==ciViewEpoch||projectAtStart!==state.project||state.view!==view)return;html+='</div>';$('mainTitle').textContent=title;$('mainBody').innerHTML=html;setVisible('insightsPanel',false);setVisible('rightbar',false);wireView(view)}
-function setView(v){if(v==='ask')ciWorkspaceState(state.project?'Ready for investigation':'Select a project');document.body.classList.toggle('ci-ask-workspace',v==='ask');document.body.classList.toggle('ci-other-workspace',v!=='ask');document.querySelectorAll('#nav button').forEach(b=>b.classList.toggle('active',b.dataset.view===v))}
+function setView(v){if(v==='ask')ciWorkspaceState(state.project?'Ready for investigation':'Select a project');document.body.classList.toggle('ci-ask-workspace',v==='ask');document.body.classList.toggle('ci-other-workspace',v!=='ask');document.querySelectorAll('#nav button[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===v))}
 function resultAt(id,v){$(id).innerHTML=`<div class="evidence">${esc(fmt(v))}</div>`}
 function wireView(v){if(v==='knowledge')wireHubManage();const bind=(id,fn)=>{if($(id))$(id).onclick=async()=>{if(!requireProject())return;try{await fn()}catch(e){toast(e.message)}}};if(v==='jira')bind('jiraSearch',async()=>{const d=await api('/api/jira-knowledge/search?'+new URLSearchParams({query:$('jiraQuery').value,top_k:'15'}));$('jiraResults').innerHTML=listOf(d).map(x=>item(x.jira_id||x.jira_key||x.key||'JIRA',x.title||x.requirement||fmt(x))).join('')||notice('No matches')});if(v==='mappings')bind('mapSearch',async()=>resultAt('mapResults',await api('/api/mapping-intelligence/lineage?'+new URLSearchParams({attribute:$('mapAttribute').value}))));if(v==='impact'){
  const mode=$('impactMode'),field=$('impactAttribute');
@@ -1142,7 +1161,11 @@ function setupProjectDialog(){
    if(existing){await projects(existing.value);dialog.close();toast('Existing project selected; no indexing needed');return;}
    const result=await api(endpoint,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
    const path=result.project?.path||result.project_path;
-   await projects(path||'');dialog.close();toast('Project registered and indexed');
+   if(!path)throw Error('Registration did not return a project path');
+   await projects(path);
+   if(projectKey(state.project)!==projectKey(path))throw Error('Registered project could not be selected; refresh projects and sync manually');
+   dialog.close();toast('Project registered; synchronizing indexes');
+   await syncSelectedProject();
   }catch(err){status.textContent='Failed: '+err.message;console.error(err)}finally{submit.disabled=false}
  };
 }
@@ -1174,7 +1197,7 @@ if(ciFollowup)ciFollowup.onkeydown=e=>{if(e.key==='Enter'){const send=$('followu
 ciBindClick('newAnalysis',()=>{if(ciQuestion)ciQuestion.value='';state.result=null;ciLiveReset(state.project);loadView('ask');if(ciQuestion)ciQuestion.focus()});
 ciBindClick('clearRecent',()=>{state.recent=[];try{localStorage.removeItem('ci_recent')}catch{}renderRecent()});
 ciBindClick('export',()=>{if(!state.result)return toast('No evidence to export');const b=new Blob([JSON.stringify(state.result,null,2)],{type:'application/json'}),a=document.createElement('a');a.href=URL.createObjectURL(b);a.download='codeintelligence-evidence.json';a.click();URL.revokeObjectURL(a.href)});
-document.querySelectorAll('#nav button').forEach(b=>b.onclick=()=>loadView(b.dataset.view));if($('workspaceMenu'))$('workspaceMenu').onchange=()=>{if($('workspaceMenu').value)loadView($('workspaceMenu').value);$('workspaceMenu').value=''};document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>showTab(b.dataset.tab));document.querySelectorAll('[data-open]').forEach(b=>b.onclick=()=>loadView(b.dataset.open));document.querySelectorAll('[data-tab-jump]').forEach(b=>b.onclick=()=>{loadView('ask');showTab(b.dataset.tabJump)});document.querySelectorAll('[data-question]').forEach(b=>b.onclick=()=>{$('question').value=b.dataset.question;run()});try{state.recent=JSON.parse(localStorage.getItem('ci_recent')||'[]')}catch{}renderRecent();renderAnswer({answer:'Ask a question to retrieve live CodeIntelligence evidence.'});ciWorkspaceState('Select a project to begin');setVisible('insightsPanel',false);updateProjectGate();check();
+document.querySelectorAll('#nav button[data-view]').forEach(b=>b.onclick=()=>loadView(b.dataset.view));if($('workspaceMenu'))$('workspaceMenu').onchange=()=>{if($('workspaceMenu').value)loadView($('workspaceMenu').value);$('workspaceMenu').value=''};document.querySelectorAll('#tabs button').forEach(b=>b.onclick=()=>showTab(b.dataset.tab));document.querySelectorAll('[data-open]').forEach(b=>b.onclick=()=>loadView(b.dataset.open));document.querySelectorAll('[data-tab-jump]').forEach(b=>b.onclick=()=>{loadView('ask');showTab(b.dataset.tabJump)});document.querySelectorAll('[data-question]').forEach(b=>b.onclick=()=>{$('question').value=b.dataset.question;run()});try{state.recent=JSON.parse(localStorage.getItem('ci_recent')||'[]')}catch{}renderRecent();renderAnswer({answer:'Ask a question to retrieve live CodeIntelligence evidence.'});ciWorkspaceState('Select a project to begin');setVisible('insightsPanel',false);updateProjectGate();check();
 
 // Hydrate newly rendered evidence without blocking ASK or changing analysis results.
 const ciJiraObserver=new MutationObserver(()=>{void hydrateJiraLinks();});

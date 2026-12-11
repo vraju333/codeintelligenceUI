@@ -11,6 +11,7 @@ from fastapi.staticfiles import StaticFiles
 ROOT = Path(__file__).resolve().parent
 BACKEND = os.getenv('CI_BACKEND_URL', 'http://127.0.0.1:8081').rstrip('/')
 ALLOWED = {
+ '/api/projects/select', '/api/projects/history-sync', '/api/rag/index/start', '/api/rag/index/status',
  '/health', '/api/projects', '/api/projects/register', '/api/projects/import-git', '/api/jira-knowledge', '/api/jira-knowledge/search',
  '/api/knowledge-agent/ask', '/api/test-suites/search', '/api/test-suites/documents', '/api/knowledge-base/documents', '/api/knowledge-base/search',
  '/api/knowledge-sync/status', '/api/knowledge-sync/runs', '/api/knowledge-sync/sync-all', '/api/knowledge-sync/sources',
