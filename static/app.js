@@ -739,7 +739,7 @@ function renderAskEvidence(r){
    const record=known.find(j=>(j.jira_id||j.jira_key||j.key)===k)||{};
    const subject=record.summary||record.title||lookup[k]||'';
    const relation=verifiedJiras.includes(k)?'Verified code change':candidateJiras.includes(k)?'Related requirement mention':'Mentioned in engineering evidence';
-   return evidenceLine(k,subject||'Subject not available in indexed JIRA records',relation);
+   return evidenceLine(k,subject||'Subject not available in indexed JIRA records',r.source==='PROJECT_SCOPED_JIRA_REQUIREMENT_SEARCH' ? `${record.created ? 'Created: '+record.created : 'Creation date unavailable'} · ${relation}` : relation);
   }).join(''),'Requirements'));
  }
  if(docs.length||rows.length)put('mappings',evidenceCard('▤',`Mapping documents · ${docs.length||rows.length}`,rows.map(x=>evidenceLine(x.provenance?.document||x.target_expression||'Mapping',`${x.source_path||''} → ${x.target_expression||x.target_attribute||''}`,`Rule: ${x.mapping_rule||'Not specified'} · ${x.provenance?.sheet||''} row ${x.provenance?.row??'—'}`)).join('')||docs.map(d=>evidenceLine(d.filename||d.title||'Document',d.source_ref||'')).join('')));
