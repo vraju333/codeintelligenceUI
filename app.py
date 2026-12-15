@@ -1,3 +1,4 @@
+import logging
 """Standalone UI gateway. Run alongside the existing CodeIntelligence backend."""
 import json
 import os
@@ -35,7 +36,7 @@ def config():
 @app.api_route('/ui/api/{path:path}', methods=['GET','POST','PATCH'])
 async def gateway(path: str, request: Request):
     route = '/' + path
-    if route not in ALLOWED and not (route.startswith('/api/knowledge-sync/sources/') and route.endswith('/disable') and request.method == 'POST' and route.split('/')[-2].isdigit()) and not (route.startswith('/api/knowledge-sync/sources/') and request.method == 'PATCH' and route.split('/')[-1].isdigit()) and not (route == '/api/knowledge-sync/connect' and request.method == 'POST') and not (route == '/api/knowledge-sync/jira/projects' and request.method == 'GET') and not (request.method == 'POST' and route.startswith('/api/knowledge-sync/sources/') and route.endswith('/sync') and route.split('/')[-2].isdigit()) and not (route.startswith('/api/release-snapshots/') and ((request.method == 'GET' and (route.endswith('/preview') or len(route.split('/')) == 4)) or (request.method == 'POST' and route == '/api/release-snapshots/finalize'))) and not (route.startswith('/api/scenario-baselines/latest/') and request.method == 'GET' and route.rsplit('/',1)[-1].isdigit()) and not (route.startswith('/api/scenario-baselines/capture/') and request.method == 'POST' and route.rsplit('/',1)[-1].isdigit()) and not (route.startswith('/api/sdlc/releases/') and (route.endswith('/report') or route.endswith('/compare'))):
+    if route not in ALLOWED and not (request.method in ('GET','POST') and route.startswith('/api/knowledge-sync/sources/') and route.endswith('/sync-job') and route.split('/')[-2].isdigit()) and not (route.startswith('/api/knowledge-sync/sources/') and route.endswith('/disable') and request.method == 'POST' and route.split('/')[-2].isdigit()) and not (route.startswith('/api/knowledge-sync/sources/') and request.method == 'PATCH' and route.split('/')[-1].isdigit()) and not (route == '/api/knowledge-sync/connect' and request.method == 'POST') and not (route == '/api/knowledge-sync/jira/projects' and request.method == 'GET') and not (request.method == 'POST' and route.startswith('/api/knowledge-sync/sources/') and route.endswith('/sync') and route.split('/')[-2].isdigit()) and not (route.startswith('/api/release-snapshots/') and ((request.method == 'GET' and (route.endswith('/preview') or len(route.split('/')) == 4)) or (request.method == 'POST' and route == '/api/release-snapshots/finalize'))) and not (route.startswith('/api/scenario-baselines/latest/') and request.method == 'GET' and route.rsplit('/',1)[-1].isdigit()) and not (route.startswith('/api/scenario-baselines/capture/') and request.method == 'POST' and route.rsplit('/',1)[-1].isdigit()) and not (route.startswith('/api/sdlc/releases/') and (route.endswith('/report') or route.endswith('/compare'))):
         raise HTTPException(404, 'Route is not exposed by the UI gateway')
     params = dict(request.query_params)
     data = await request.body() if request.method in ('POST','PATCH') else None
@@ -47,6 +48,7 @@ async def gateway(path: str, request: Request):
             raise HTTPException(resp.status_code, detail=resp.text[:700])
         return resp.json()
     except httpx.ReadTimeout as exc:
+        logging.getLogger(__name__).warning("Gateway read timeout: %s %s", request.method, route)
         raise HTTPException(504, "Backend response exceeded the 90-second read timeout; analysis may still be running. Check backend logs before retrying.") from exc
     except httpx.RequestError as exc:
         raise HTTPException(502, f'Backend unavailable at configured CI_BACKEND_URL: {type(exc).__name__}') from exc

@@ -110,6 +110,24 @@ async function mappingDocumentProjectPath(){
  return selected;
 }
 
+async function syncKnowledgeSource(id, selected, progress){
+ const path='/api/knowledge-sync/sources/'+encodeURIComponent(id)+'/sync-job';
+ let job=await api(path,{method:'POST'}), failures=0;
+ while(job.status==='RUNNING'){
+  if(state.project!==selected)throw Error('Project changed; background synchronization continues.');
+  progress(job.stage || 'Waiting for background knowledge synchronization…');
+  await new Promise(resolve=>setTimeout(resolve,5000));
+  if(state.project!==selected)throw Error('Project changed; background synchronization continues.');
+  try{job=await api(path);failures=0;}catch(e){
+   if(++failures>=15)throw Error('Synchronization status unavailable; job may still be running. Click Sync to reconnect. '+e.message);
+  }
+ }
+ if(job.status==='NOT_FOUND')throw Error('Backend restarted; click Sync to resume using saved indexes.');
+ if(job.status==='FAILED')return {...job.result,status:'FAILED'};
+ if(job.status!=='COMPLETED')throw Error('Unexpected synchronization status: '+job.status);
+ return job.result;
+}
+
 async function syncSelectedProject(){
  if(!requireProject())return;
  const selected=state.project, btn=$('syncProjectBtn'),status=$('syncProjectStatus');
@@ -140,7 +158,7 @@ async function syncSelectedProject(){
    if(state.project!==selected){status.textContent='Project changed; remaining sync cancelled';return}
    status.textContent=`Syncing ${ok+errors.length+1}/${eligible.length}: ${source.name||source.source_type}`;
    try{
-    const result=await api('/api/knowledge-sync/sources/'+encodeURIComponent(source.id)+'/sync',{method:'POST'});
+    const result=await syncKnowledgeSource(source.id,selected,msg=>{status.textContent=(source.name||source.id)+': '+msg});
     if(result.status==='FAILED'||Number(result.failed||0)>0){errors.push((source.name||source.id)+': '+(result.error||'sync failed'));continue}
     ok++;skipped+=Number(result.skipped||0);changed+=Number(result.created||0)+Number(result.updated||0);
    }catch(e){errors.push((source.name||source.id)+': '+e.message)}
@@ -173,7 +191,7 @@ async function syncSelectedProject(){
   if(state.view==='ask')restoreAskAfterSync(selected,ok,eligible.length,changed,skipped,errors);
   else ciWorkspaceState(errors.length?'Sync completed with errors':'Project knowledge synchronized','done');
 
- }catch(e){if(state.project!==selected)return;status.textContent='Sync failed';ciWorkspaceState('Sync failed: '+e.message,'error');toast(e.message)}
+ }catch(e){if(state.project!==selected)return;status.textContent='Sync failed: '+e.message;ciWorkspaceState('Sync failed: '+e.message,'error');toast(e.message)}
  finally{btn.dataset.busy='false';updateProjectGate()}
 }
 // Persistent investigation workspace, visible even before the first agent event.
@@ -602,10 +620,10 @@ document.addEventListener('click',event=>{
 });
 // Normalize Git-only history for presentation; subject keys are mentions, not verified links.
 function historicalGroups(r,git){
- if(r?.source!=='GIT_SYMBOL_HISTORY')return git;
  const groups=Object.create(null);
+ if(!Object.values(git||{}).some(g=>array(g?.commits).length)&&array(r.git_commits).length)git={GIT:{commits:r.git_commits}};
  for(const [key,g] of Object.entries(git||{}))for(const c of array(g?.commits)){
-  const keys=jiraKeyPattern.test(key)?[key]:[...new Set(String(c.subject||c.message||'').match(/\b[A-Z][A-Z0-9_]*-\d+\b/g)||[])];
+  const keys=jiraKeyPattern.test(key)?[key]:[...new Set((String(c.subject||c.message||'').match(/\b[A-Z][A-Z0-9_]*-\d+\b/gi)||[]).map(k=>k.toUpperCase()))];
   for(const k of keys.length?keys:['GIT']) (groups[k]??={commits:[]}).commits.push(c);
  }
  return groups;
@@ -615,12 +633,12 @@ function groupedHistoricalJiras(r,git){
  const stamp=c=>Date.parse(c?.committed_at||'')||0;
  const latest=g=>Math.max(0,...array(g?.commits).map(stamp));
  const dateLabel=c=>stamp(c)?new Date(c.committed_at).toISOString().replace('T',' ').slice(0,19)+' UTC':'';
- const groups=Object.entries(historicalGroups(r,git)||{}).filter(([key,g])=>(jiraKeyPattern.test(key)||(r.source==='GIT_SYMBOL_HISTORY'&&key==='GIT'))&&array(g?.commits).some(c=>c?.sha||c?.commit||c?.hash));
+ const groups=Object.entries(historicalGroups(r,git)||{}).filter(([key,g])=>(jiraKeyPattern.test(key)||key==='GIT')&&array(g?.commits).some(c=>c?.sha||c?.commit||c?.hash));
  if(!groups.length)return historicalPagination(r);
  groups.sort((a,b)=>latest(b[1])-latest(a[1]));
  let previousMonth=null;
  const known=[...array(r.jiras),...array(r.historical_jiras),...array(r.jira_issues),...array(r.engineering_evidence?.historical_jiras),...array(r.engineering_evidence?.jira_issues),...(r.jira?[r.jira]:[])];
- return `<section class="ci-result" style="display:block;white-space:normal;padding:12px;line-height:1.4"><div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:0 0 4px"><h3 style="margin:0;padding:0">Historical evidence · ${new Set(groups.flatMap(([,g])=>array(g.commits).map(c=>c.sha||c.commit||c.hash).filter(Boolean))).size} commits</h3><span class="ci-sub" style="margin:0">Newest first ↓</span></div><p class="ci-sub" style="margin:0 0 6px;padding:0">${r.source==='GIT_SYMBOL_HISTORY'?'JIRA keys are inferred from commit subjects, not verified issue links. ':''}Matching commits returned by the backend; counts are not necessarily complete issue history.</p>${historicalPagination(r)}${groups.map(([key,g])=>{
+ return `<section class="ci-result" style="display:block;white-space:normal;padding:12px;line-height:1.4"><div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin:0 0 4px"><h3 style="margin:0;padding:0">Historical evidence · ${new Set(groups.flatMap(([,g])=>array(g.commits).map(c=>c.sha||c.commit||c.hash).filter(Boolean))).size} commits</h3><span class="ci-sub" style="margin:0">Newest first ↓</span></div><p class="ci-sub" style="margin:0 0 6px;padding:0">JIRA keys may be inferred from commit subjects; this is not proof of issue implementation. Matching commits returned by the backend; counts are not necessarily complete issue history.</p>${historicalPagination(r)}${groups.map(([key,g])=>{
   const unique=new Map();for(const c of array(g.commits)){const sha=c?.sha||c?.commit||c?.hash;if(sha&&!unique.has(sha))unique.set(sha,c);}
   const ordered=[...unique].sort((a,b)=>stamp(b[1])-stamp(a[1]));
   const newest=ordered[0]?.[1];
@@ -630,10 +648,30 @@ function groupedHistoricalJiras(r,git){
   const indexed=r._jiraSummaries?.[key]||record.summary||(record.metadata_available!==false?record.title:'');
   const title=key==='GIT'?'No JIRA key in commit subject':indexed||('Git subject (JIRA metadata unavailable): '+(newest?.subject||record.title||'Unavailable'));
   const patchCounts=new Map();for(const [,c] of ordered)if(c.patch_id)patchCounts.set(c.patch_id,(patchCounts.get(c.patch_id)||0)+1);
-  return `${heading}<details class="ev-technical" style="margin:0 0 5px;padding:0;min-height:0;white-space:normal;line-height:1.4"><summary style="padding:7px 10px;margin:0;min-height:0;cursor:pointer;line-height:1.4"><span style="display:inline-flex;vertical-align:middle;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;width:calc(100% - 22px)"><span>${key==='GIT'?'Commits without JIRA association':jiraTitle(key)} · ${unique.size} commit${unique.size===1?'':'s'}</span><span class="ev-muted" style="font-size:12px">${esc(dateLabel(newest))}</span></span><div class="ev-muted" style="margin:2px 0 0 14px;padding:0;line-height:1.4">${esc(title)}</div></summary><template data-ci-lazy>${ordered.map(([sha,c])=>`<div class="ev-line"><strong>${esc(sha.slice(0,12))}</strong><div class="ev-muted">${esc(dateLabel(c))}</div><div>${esc(c.subject||c.message||'Commit')}</div>${c.patch_id&&patchCounts.get(c.patch_id)>1?'<div class="ev-muted">Equivalent patch; individual commit retained</div>':''}${historicalLink(c.url||c.commit_url,'Open commit')}${c.pull_request_url?' · '+historicalLink(c.pull_request_url,'Open pull request'):''}<details class="ev-technical"><summary>Code evidence</summary><template data-ci-lazy><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(fmt({changed_files:c.changed_files||[],symbol_matches:c.symbol_matches||{},java_files:c.java_files||[],diff_lines:c.diff_lines||[]}))}</pre></template></details></div>`).join('')}</template></details>`;
+  return `${heading}<details class="ev-technical" style="margin:0 0 5px;padding:0;min-height:0;white-space:normal;line-height:1.4"><summary style="padding:7px 10px;margin:0;min-height:0;cursor:pointer;line-height:1.4"><span style="display:inline-flex;vertical-align:middle;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;width:calc(100% - 22px)"><span>${key==='GIT'?'Commits without JIRA association':historicalLink(r.jira_links?.[key],key)} · ${unique.size} commit${unique.size===1?'':'s'}</span><span class="ev-muted" style="font-size:12px">${esc(dateLabel(newest))}</span></span><div class="ev-muted" style="margin:2px 0 0 14px;padding:0;line-height:1.4">${esc(title)}</div></summary><template data-ci-lazy>${ordered.map(([sha,c])=>`<div class="ev-line"><strong>${historicalLink(c.url||c.commit_url||r.git_commit_links?.[sha],sha.slice(0,12))}</strong><div class="ev-muted">${esc(dateLabel(c)||'Commit date unavailable')} · Author: ${esc(c.author||c.author_name||'Unavailable')}${c.committer?' · Committer: '+esc(c.committer):''}</div><div>${esc(c.subject||c.message||'Commit')}</div>${array(c.changed_files).map(f=>`<div class="ev-muted">${esc(typeof f==='string'?f:f.file||f.path||'')}</div>`).join('')}${c.patch_id&&patchCounts.get(c.patch_id)>1?'<div class="ev-muted">Equivalent patch; individual commit retained</div>':''}${historicalLink(c.url||c.commit_url||r.git_commit_links?.[sha],'Open commit')}${c.pull_request_url?' · '+historicalLink(c.pull_request_url,'Open pull request'):''}<details class="ev-technical"><summary>Code evidence</summary><template data-ci-lazy><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(fmt({changed_files:c.changed_files||[],symbol_matches:c.symbol_matches||{},java_files:c.java_files||[],diff_lines:c.diff_lines||[]}))}</pre></template></details></div>`).join('')}</template></details>`;
  }).join('')}${historicalPagination(r)}</section>`;
 }
+function renderHistoricalImpact(r){
+ const commits=impactGitCommits(r), files=historicalFiles(r);
+ const production=files.filter(f=>f.is_test===false), tests=files.filter(f=>f.is_test===true);
+ const testRows=Object.values(r.historical_test_changes||{}).flatMap(array);
+ const testByFile=new Map(testRows.map(f=>[JSON.stringify([f.commit_sha,f.file]),f]));
+ const methods=f=>array(f.changed_methods);
+ const fileCard=(f,isTest)=>{
+  const evidence=isTest?testByFile.get(JSON.stringify([f.commit.sha,f.file])):f;
+  const changes=isTest?(evidence?methods(evidence):methods(f).filter(m=>m.is_test_method===true)):methods(f);
+  const helpers=isTest?array(evidence?.other_changed_methods):[];
+  const row=m=>`<div class="ev-line">${historicalLink(historicalSource(f,m),m.method||'Method')} · ${esc(m.change||'Changed')}</div>`;
+  return `<details class="ci-source-group"><summary>${historicalLink(historicalSource(f),f.file)} · ${changes.length} ${isTest?'test':'method'} changes</summary><div class="ev-line">${historicalLink(f.commit.url||r.git_commit_links?.[f.commit.sha],String(f.commit.sha||'').slice(0,12))}</div>${changes.map(row).join('')||'<p class="ev-muted">No method-level changes resolved; file evidence retained.</p>'}${helpers.length?`<h5>Other changed methods</h5>${helpers.map(row).join('')}`:''}<pre style="white-space:pre-wrap;overflow-wrap:anywhere">${array(f.diff_lines).map(esc).join('\n')}</pre><small>Available diff excerpt</small></details>`;
+ };
+ const count=xs=>new Set(xs.map(f=>f.file)).size;
+ const allPaths=new Set(commits.flatMap(c=>array(c.changed_files)).filter(f=>typeof f==='string'));
+ const other=[...allPaths].filter(p=>!files.some(f=>f.file===p));
+ const section=(title,rows,isTest)=>`<section class="ci-impact-panel"><h3>${title} · ${count(rows)} files</h3>${rows.map(f=>fileCard(f,isTest)).join('')||notice('No matching file-level evidence returned.')}</section>`;
+ return `<div class="ev-dashboard"><section class="ci-impact-highlights"><h3>Overall impact</h3><div class="ci-impact-metrics">${[[commits.length,'Git commits'],[allPaths.size,'Changed paths'],[count(production),'Production files'],[count(tests),'Regression test files']].map(([n,l])=>`<div><b>${n}</b><span>${l}</span></div>`).join('')}</div><p class="ev-muted">Historical commit changes only. Current downstream impact and test execution are not verified.${r.jira_requirement_verified===false?' JIRA requirement metadata unavailable.':''}</p></section>${section('Production code',production,false)}${section('Regression tests',tests,true)}${other.length?`<details class="ev-technical"><summary>Other changed paths · ${other.length}</summary>${other.map(p=>`<div class="ev-line">${esc(p)}</div>`).join('')}</details>`:''}${groupedHistoricalJiras(r,r.git_commit_evidence||{})||''}<details class="ev-technical"><summary>Full analysis text</summary><div class="ev-readable">${findLinks(textAnswer(r))}</div></details>${technicalDetails(r)}</div>`;
+}
 function renderAskEvidence(r){
+ if(r?.source==='LOCAL_JIRA_HISTORY'&&r?.query_dsl?.intent==='JIRA_HISTORICAL_IMPACT')return renderHistoricalImpact(r);
  if(r?.intent==='JIRA_IMPACT_ANALYSIS'||r?.source==='JIRA_REQUIREMENT_IMPACT')return renderAdaptiveImpact(r);
  if(r?.source==='MAPPING_DOCUMENT_EVIDENCE'&&askPresentation(r).primary.has('mappings'))return `<div class="ev-dashboard">${mappingContent(r)}${technicalDetails(r)}</div>`;
 
@@ -799,27 +837,6 @@ async function enrichAskJiraSubjects(result){
 }
 
 function setSteps(lines){$('steps').innerHTML=lines.map(x=>`<div class="${x[0]}">${x[0]==='done'?'✓':x[0]==='running'?'◉':'○'} ${esc(x[1])}</div>`).join('')}
-// Route explicit impact-analysis requests through the same structured endpoint as the
-// Impact Analysis workspace. Generic ASK and history queries retain agent routing.
-function askImpactTarget(query){
- const q=String(query||'').trim();
- const jira=q.match(/\b[A-Z][A-Z0-9]+-\d+\b/i);
- // All explicit JIRA impact, API, mapping, regression and release questions share
- // the same structured evidence contract; the view is chosen independently.
- if(jira && /\b(analy[sz]e|analysis|impact|affected|api|apis|endpoint|mapping|mapped|gap|regression|tests?|coverage|release|baseline|history|call path|dependency)\b/i.test(q))
-  return {mode:'jira',value:jira[0].toUpperCase()};
- if(!/\b(impact|affected|affect|analysis|analy[sz]e)\b/i.test(q))return null;
- const identifiers=[
-  [/\bcountry[\s_-]*code\b/i,'countryCode'],
-  [/\bfirst[\s_-]*name\b/i,'firstName'],
-  [/\blast[\s_-]*name\b/i,'lastName'],
-  [/\bfull[\s_-]*name\b/i,'fullName'],
-  [/\baccount[\s_-]*type\b/i,'accountType'],
-  [/\bprimary[\s_-]*email\b/i,'primaryEmail']
- ];
- for(const [pattern,value] of identifiers)if(pattern.test(q))return {mode:'attribute',value};
- return null;
-}
 // Phase 11: render existing backend investigation events as progressive, source-labeled UI.
 // This is an incremental AG-UI-style experience, not a claim of AG-UI protocol compliance.
 let ciLiveStream=null;
@@ -869,31 +886,7 @@ function ciLiveEvidence(payload){
  }
 }
 function ciLiveEvent(event,handler){try{handler(JSON.parse(event.data||'{}'))}catch(error){ciLiveStep('Could not parse a stream event','error')}}
-async function runStructuredImpact(target,query){
- const project=state.project;
- ciLiveReset(state.project);ciLiveStatus('Running');ciLiveStep('Starting project-scoped investigation');$('run').disabled=true;$('runState').textContent='Running';
- setSteps([['running','Analyzing source and requirement evidence…']]);
- $('mainBody').innerHTML=notice('Analyzing impacted operations, JIRA, mappings and tests…');
- try{
-  const r=await api('/api/requirement-impact/analyze',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({mode:target.mode,value:target.value,project})});
-  if(state.project!==project||state.view!=='ask'||state.question!==query)return;
-  const result={...r,intent:'JIRA_IMPACT_ANALYSIS',source:'JIRA_REQUIREMENT_IMPACT'};
-  renderAnswer(result);saveRecent(query);
-  ciLiveStep('Project-scoped impact analysis completed','done');
-  ciLiveEvidence({panel:{title:'Structured impact evidence',classification:'PROJECT_SCOPED_ANALYSIS',count:(result.operation_evidence?.potentially_related||[]).length,items:{status:result.status,attribute:result.input,project:result.project,source_backed_operations:(result.operation_evidence?.potentially_related||[]).map(o=>o.http_method+' '+o.endpoint),historical_jiras:(result.historical_jiras||[]).length,mappings:(result.mappings||[]).length,test_cases:(result.test_cases||[]).length}}});
-  ciLiveStatus('Completed');
-  $('runState').textContent='Completed';
-  setSteps([['done','Structured project-scoped impact analysis completed']]);
- }catch(error){
-  ciLiveStatus('Failed');ciLiveStep('Impact analysis failed','error');
-  $('runState').textContent='Failed';
-  $('mainBody').innerHTML=notice('Impact analysis failed: '+(error.message||error));
-  setSteps([['error','Structured impact request failed']]);
- }finally{$('run').disabled=false;}
-}
-function run(){if(!requireProject())return;state.impactFocusOverride=null;const query=$('question').value.trim();if(!query)return toast('Enter a question');ciLiveReset(state.project);state.investigation=null;state.result=null;state.question=query;state.view='ask';setView('ask');const impactTarget=askImpactTarget(query);// JIRA ASK must use the comprehensive knowledge-agent endpoint; do not bypass it.
- // Project path is passed to the event gateway below.
- if(impactTarget){runStructuredImpact(impactTarget,query);return;}$('run').disabled=true;$('runState').textContent='Running';setSteps([['running','Retrieving verified engineering evidence…']]);$('mainBody').innerHTML='<div class="empty">Waiting for backend response…</div>';const source=new EventSource('/ui/agent/events?'+new URLSearchParams({query,project_path:state.project,project:state.project}).toString());let finished=false;ciLiveStream=source;
+function run(){if(!requireProject())return;state.impactFocusOverride=null;const query=$('question').value.trim();if(!query)return toast('Enter a question');ciLiveReset(state.project);state.investigation=null;state.result=null;state.question=query;state.view='ask';setView('ask');$('run').disabled=true;$('runState').textContent='Running';setSteps([['running','Retrieving verified engineering evidence…']]);$('mainBody').innerHTML='<div class="empty">Waiting for backend response…</div>';const source=new EventSource('/ui/agent/events?'+new URLSearchParams({query,project_path:state.project,project:state.project}).toString());let finished=false;ciLiveStream=source;
 source.addEventListener('RUN_STARTED',()=>setSteps([['running','Starting agent run…']]));source.addEventListener('STEP_STARTED',e=>setSteps([['done','Query accepted'],['running',JSON.parse(e.data).step]]));source.addEventListener('STEP_STARTED',e=>ciLiveEvent(e,d=>ciLiveStep(d.step||'Agent step')));source.addEventListener('STEP_FINISHED',e=>setSteps([['done','Query accepted'],['done',JSON.parse(e.data).step]]));source.addEventListener('STEP_FINISHED',e=>ciLiveEvent(e,d=>ciLiveStep(d.step||'Step completed','done')));source.addEventListener('STATE_SNAPSHOT',e=>{const snapshot=JSON.parse(e.data);state.investigation=snapshot.investigation||null;renderAnswer(snapshot.result);saveRecent(query)});source.addEventListener('TOOL_EVIDENCE',e=>{const panel=JSON.parse(e.data).panel;setSteps([['done','Query accepted'],['running','Received '+(panel?.title||'tool evidence')]])});source.addEventListener('TOOL_EVIDENCE',e=>ciLiveEvent(e,d=>{ciLiveEvidence(d);ciLiveStatus('Evidence arriving')}));source.addEventListener('RUN_FINISHED',()=>{ciLiveStatus('Completed');ciLiveStep('Investigation completed','done');finished=true;source.close();if(ciLiveStream===source)ciLiveStream=null;$('run').disabled=false;$('runState').textContent='Completed';setSteps(state.result?executionSummary(state.result):[['done','Backend completed']])});source.addEventListener('RUN_ERROR',e=>{ciLiveStatus('Failed');ciLiveStep('Investigation failed','error');finished=true;source.close();if(ciLiveStream===source)ciLiveStream=null;$('run').disabled=false;$('runState').textContent='Failed';const m=JSON.parse(e.data).message;$('mainBody').innerHTML=notice(m);setSteps([['done','Query accepted'],['error','Backend request failed']])});source.onerror=()=>{if(!finished){ciLiveStatus('Disconnected');ciLiveStep('Stream disconnected','error');source.close();if(ciLiveStream===source)ciLiveStream=null;$('run').disabled=false;$('runState').textContent='Disconnected';$('mainBody').innerHTML=notice('Could not reach the ASK stream. Check backend and UI server.')}}}
 function saveRecent(q){const norm=x=>x.toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();state.recent=[q,...state.recent.filter(x=>norm(x)!==norm(q))].slice(0,8);try{localStorage.setItem('ci_recent',JSON.stringify(state.recent))}catch{}renderRecent()}
 function renderRecent(){$('recent').innerHTML=state.recent.map(q=>`<button title="${esc(q)}" data-recent="${esc(q)}">◈ ${esc(q)}</button>`).join('')||'<div class="muted">No recent analyses</div>';document.querySelectorAll('[data-recent]').forEach(b=>b.onclick=()=>{if(!requireProject())return;$('question').value=b.dataset.recent;run()});updateProjectGate()}
@@ -996,7 +989,7 @@ function wireHubManage(){
   const selectedProject=state.project;
   b.disabled=true;show('Synchronizing folder and refreshing document counts…');
   try{
-   const r=await api('/api/knowledge-sync/sources/'+b.dataset.hubSync+'/sync',{method:'POST'});
+   const r=await syncKnowledgeSource(b.dataset.hubSync,selectedProject,show);
    hubLastAction='Sync result: '+fmt(r);
    if(state.project!==selectedProject)return;
    // Refresh the complete Knowledge Hub after the POST has finished. A GET reload
