@@ -668,8 +668,49 @@ function renderHistoricalImpact(r){
  const allPaths=new Set(commits.flatMap(c=>array(c.changed_files)).filter(f=>typeof f==='string'));
  const other=[...allPaths].filter(p=>!files.some(f=>f.file===p));
  const section=(title,rows,isTest)=>`<section class="ci-impact-panel"><h3>${title} · ${count(rows)} files</h3>${rows.map(f=>fileCard(f,isTest)).join('')||notice('No matching file-level evidence returned.')}</section>`;
- return `<div class="ev-dashboard"><section class="ci-impact-highlights"><h3>Overall impact</h3><div class="ci-impact-metrics">${[[commits.length,'Git commits'],[allPaths.size,'Changed paths'],[count(production),'Production files'],[count(tests),'Regression test files']].map(([n,l])=>`<div><b>${n}</b><span>${l}</span></div>`).join('')}</div><p class="ev-muted">Historical commit changes only. Current downstream impact and test execution are not verified.${r.jira_requirement_verified===false?' JIRA requirement metadata unavailable.':''}</p></section>${section('Production code',production,false)}${section('Regression tests',tests,true)}${other.length?`<details class="ev-technical"><summary>Other changed paths · ${other.length}</summary>${other.map(p=>`<div class="ev-line">${esc(p)}</div>`).join('')}</details>`:''}${groupedHistoricalJiras(r,r.git_commit_evidence||{})||''}<details class="ev-technical"><summary>Full analysis text</summary><div class="ev-readable">${findLinks(textAnswer(r))}</div></details>${technicalDetails(r)}</div>`;
+ return `<div class="ev-dashboard"><section class="ci-impact-highlights"><h3>Overall impact</h3><div class="ci-impact-metrics">${[[commits.length,'Git commits'],[allPaths.size,'Changed paths'],[count(production),'Production files'],[count(tests),'Regression test files']].map(([n,l])=>`<div><b>${n}</b><span>${l}</span></div>`).join('')}</div><p class="ev-muted">Historical commit changes only. Current downstream impact and test execution are not verified.${r.jira_requirement_verified===false?' JIRA requirement metadata unavailable.':''}</p></section>${section('Production code',production,false)}${section('Regression tests',tests,true)}${other.length?`<details class="ev-technical"><summary>Other changed paths · ${other.length}</summary>${other.map(p=>`<div class="ev-line">${esc(p)}</div>`).join('')}</details>`:''}${groupedHistoricalJiras(r,r.git_commit_evidence||{})||''}${historicalDifferenceCards(r)}<details class="ev-technical"><summary>Full analysis text</summary><div class="ev-readable">${findLinks(textAnswer(r))}</div></details>${technicalDetails(r)}</div>`;
 }
+// Present only structured, commit-parent differences; never infer changes from prose.
+function historicalDifferenceCards(r){
+ const groups=Object.entries(r.git_commit_evidence||{});
+ const rows=[];
+ for(const [key,g] of groups){
+  const seen=new Set();
+  for(const c of array(g?.commits))for(const f of array(c.java_files)){
+   const id=JSON.stringify([c.sha||c.commit,f.file]);
+   if(!f.file||seen.has(id)||typeof f.is_test!=='boolean')continue;
+   seen.add(id);rows.push({key,c,f});
+  }
+ }
+ if(!rows.length)return '';
+ const testsOnly=r.tests_only===true;
+ const visible=rows.filter(x=>!testsOnly||x.f.is_test);
+ const owners=new Map();
+ for(const x of visible){if(!owners.has(x.f.file))owners.set(x.f.file,new Set());owners.get(x.f.file).add(x.key);}
+ const shared=path=>owners.get(path).size>1;
+  const method=(f,c,m)=>`<div class="ev-line">${historicalLink(historicalSource({...f,commit:c},m),m.method||'Method')} · ${esc(m.change||'Changed')}</div>`;
+  const detail=({key,c,f})=>{
+   const all=array(f.changed_methods),other=array(f.other_changed_methods);
+   const methods=f.is_test?all.filter(m=>m.is_test_method===true):all;
+   const helpers=f.is_test?[...other,...all.filter(m=>m.is_test_method!==true)]:[];
+   const diff=array(f.diff_lines).filter(x=>typeof x==='string');
+   const lines=diff.map(line=>`<span style="display:block;white-space:pre-wrap;overflow-wrap:anywhere;${line.startsWith('+')?'background:#16a34a20;color:inherit':line.startsWith('-')?'background:#dc262620;color:inherit':''}">${esc(line)}</span>`).join('');
+   return `<div class="ev-line"><strong>${historicalLink(r.jira_links?.[key],key)}</strong> · ${historicalLink(c.url||c.commit_url||r.git_commit_links?.[c.sha],String(c.sha||c.commit||'').slice(0,12))}<div>${esc(c.subject||'')}</div>${methods.map(m=>method(f,c,m)).join('')||'<p class="ev-muted">No method-level changes resolved.</p>'}${helpers.length?'<h5>Other changed methods (not verified tests)</h5>'+helpers.map(m=>method(f,c,m)).join(''):''}${lines?'<pre style="margin:8px 0">'+lines+'</pre>':'<p class="ev-muted">No diff excerpt returned.</p>'}<small>Removed (−) and added (+) lines against this commit’s own parent; excerpt only.</small></div>`;
+  };
+ const card=(title,isTest)=>{
+  const selected=visible.filter(x=>x.f.is_test===isTest&&!shared(x.f.file));
+  const count=new Set(selected.map(x=>x.f.file)).size;
+  const body=groups.map(([key])=>{
+   const paths=new Map();for(const x of selected.filter(x=>x.key===key)){if(!paths.has(x.f.file))paths.set(x.f.file,[]);paths.get(x.f.file).push(x);}
+   return `<details class="ci-source-group" open><summary>${historicalLink(r.jira_links?.[key],key)} · ${paths.size} files</summary>${[...paths].sort((a,b)=>a[0].localeCompare(b[0])).map(([path,items])=>`<details class="ci-source-group"><summary><span style="white-space:normal;overflow-wrap:anywhere">${esc(path)}</span></summary><template data-ci-lazy>${items.map(detail).join('')}</template></details>`).join('')||'<p class="ev-muted">No unique files in returned evidence.</p>'}</details>`;
+  }).join('');
+  return `<details class="ev-technical" style="grid-column:1/-1;min-width:0"><summary>${title} · ${count} files</summary><template data-ci-lazy><div style="padding:12px"><p class="ev-muted">Unique to each JIRA in returned evidence only. ${isTest?'Test execution not verified.':'Downstream impact not verified.'}</p>${body}</div></template></details>`;
+ };
+ const common=[...owners.keys()].filter(shared).sort();
+ const commonCard=groups.length>1?`<details class="ev-technical" style="grid-column:1/-1;min-width:0"><summary>Common Changes · ${common.length} files</summary><div style="padding:12px"><p class="ev-muted">Shared files in returned evidence; expand to compare each JIRA’s own commit-parent differences.</p>${common.map(path=>`<details class="ci-source-group"><summary><span style="white-space:normal;overflow-wrap:anywhere">${esc(path)}</span></summary><template data-ci-lazy><div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr));gap:12px">${groups.filter(([key])=>owners.get(path).has(key)).map(([key])=>`<section style="min-width:0;overflow-wrap:anywhere"><h4>${historicalLink(r.jira_links?.[key],key)}</h4>${visible.filter(x=>x.key===key&&x.f.file===path).map(detail).join('')}</section>`).join('')}</div></template></details>`).join('')||'<p class="ev-muted">No shared files in returned evidence.</p>'}</div></details>`:'';
+ return (testsOnly?'':card('Code Changes',false))+card('Test Changes',true)+commonCard;
+}
+
 function renderAskEvidence(r){
  if(r?.source==='LOCAL_JIRA_HISTORY'&&r?.query_dsl?.intent==='JIRA_HISTORICAL_IMPACT')return renderHistoricalImpact(r);
  if(r?.intent==='JIRA_IMPACT_ANALYSIS'||r?.source==='JIRA_REQUIREMENT_IMPACT')return renderAdaptiveImpact(r);
@@ -689,6 +730,7 @@ function renderAskEvidence(r){
  const put=(kind,html)=>{if(presentation.all||presentation.primary.has(kind))cards.push(html);else related.push(html)};
  const grouped=groupedHistoricalJiras(r,git);
  if(grouped){if(presentation.all||presentation.primary.has('jira')||presentation.primary.has('code'))cards.push(grouped);else related.push(grouped);}
+ if(r?.source==='LOCAL_JIRA_HISTORY'&&r.jira_comparison){const differences=historicalDifferenceCards(r);if(differences)cards.push(differences);}
  if(!grouped&&commitKeys.length)put('code',evidenceCard('⑂',`Git changes · ${commitKeys.length}`,commitKeys.map(k=>{const c=commits.find(c=>(c.commit||c.sha||c.hash)===k)||{};const url=urls.find(u=>u.endsWith(k));return `<div class="ev-line"><strong>${esc(k.slice(0,12))}</strong><div>${esc(c.subject||c.message||'Commit found in engineering evidence')}</div>${url?`<a href="${esc(url)}" target="_blank" rel="noopener noreferrer">Open commit ↗</a>`:''}</div>`}).join(''),'Commit evidence'));
  if(!grouped&&jiraKeys.length){
   const known=[...array(r.historical_jiras),...array(r.jiras),...array(r.jira_issues),...array(engineering.historical_jiras),...array(engineering.jira_issues),...(r.jira?[r.jira]:[])];
